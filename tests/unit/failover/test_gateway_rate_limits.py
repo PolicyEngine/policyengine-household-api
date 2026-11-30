@@ -422,3 +422,70 @@ def test_forwarded_requests_tell_workers_the_gateway_owns_rate_limits(
     _post(gateway, "/us/calculate_demo", forwarded_for="203.0.113.1")
 
     assert gateway.forwarded_payloads[0][GATEWAY_RATE_LIMITED_PAYLOAD_KEY]
+
+
+WORKER_REINTERPRETED_PATHS = [
+    # Flask's test client in the workers splits the decoded path at "?",
+    # drops a "#" fragment and strips tabs and newlines, so these paths would
+    # reach the limited views while matching no gateway rule.
+    "/us/calculate_demo%3F",
+    "/us/calculate_demo%23",
+    "/us/calculate_demo%09",
+    "/us/calculate_demo%0A",
+    "/us/calculate%3Fdebug=1",
+]
+
+
+@pytest.mark.parametrize("encoded_path", WORKER_REINTERPRETED_PATHS)
+def test_paths_workers_would_route_differently_are_rejected(
+    build_rate_limited_gateway, encoded_path
+):
+    gateway = build_rate_limited_gateway()
+
+    responses = [
+        _post(gateway, encoded_path, forwarded_for="203.0.113.1")
+        for _ in range(2)
+    ]
+
+    assert _statuses(responses) == [400, 400]
+    assert responses[0].get_json()["code"] == "invalid_path"
+    assert gateway.forwarded_payloads == []
+
+
+def test_paths_workers_would_route_differently_are_rejected_without_limits(
+    build_rate_limited_gateway,
+):
+    gateway = build_rate_limited_gateway(
+        rate_limit_config=GatewayRateLimitConfig(enabled=False)
+    )
+
+    response = _post(gateway, "/us/calculate_demo%3F")
+
+    assert response.status_code == 400
+    assert gateway.forwarded_payloads == []
+
+
+def test_requests_matching_no_rule_keep_worker_limits(
+    build_rate_limited_gateway,
+):
+    # Only requests the gateway counted tell workers to skip their limits, so
+    # any route the gateway does not recognize stays limited by the worker.
+    gateway = build_rate_limited_gateway()
+
+    _post(gateway, "/us/unknown_endpoint", forwarded_for="203.0.113.1")
+
+    assert (
+        GATEWAY_RATE_LIMITED_PAYLOAD_KEY not in gateway.forwarded_payloads[0]
+    )
+
+
+def test_gateway_with_limits_disabled_lets_workers_skip_every_limit(
+    build_rate_limited_gateway,
+):
+    gateway = build_rate_limited_gateway(
+        rate_limit_config=GatewayRateLimitConfig(enabled=False)
+    )
+
+    _post(gateway, "/us/unknown_endpoint", forwarded_for="203.0.113.1")
+
+    assert gateway.forwarded_payloads[0][GATEWAY_RATE_LIMITED_PAYLOAD_KEY]
