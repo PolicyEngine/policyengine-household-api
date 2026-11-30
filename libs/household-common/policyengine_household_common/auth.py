@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-from base64 import urlsafe_b64decode
-from binascii import Error as Base64DecodeError
+from base64 import b64decode
 from collections.abc import Mapping
 import json
 import logging
@@ -123,16 +122,14 @@ def _token_key_id(token_string: str) -> str | None:
     """Read an untrusted JWT key ID for key selection only."""
     try:
         encoded_header, _, _ = token_string.split(".")
+        if "+" in encoded_header or "/" in encoded_header:
+            return None
         padding = "=" * (-len(encoded_header) % 4)
-        header = json.loads(
-            urlsafe_b64decode(encoded_header + padding).decode()
+        decoded_header = b64decode(
+            encoded_header + padding, altchars=b"-_", validate=True
         )
-    except (
-        Base64DecodeError,
-        ValueError,
-        UnicodeDecodeError,
-        json.JSONDecodeError,
-    ):
+        header = json.loads(decoded_header.decode())
+    except (ValueError, RecursionError):
         return None
     if not isinstance(header, Mapping):
         return None
