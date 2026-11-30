@@ -15,7 +15,6 @@ from policyengine_core.parameters import get_parameter
 from policyengine_core.model_api import Enum
 from policyengine_core.periods import instant, period as parse_period
 import copy
-import dpath
 import math
 from dataclasses import dataclass
 
@@ -87,14 +86,8 @@ class _VariableSlot:
     period_map: dict
 
 
-def _walk_variable_slots(household: dict, system):
-    """Yield a ``_VariableSlot`` for every (entity, variable) period map.
-
-    Skips the top-level ``axes`` list, any non-dict value, and any
-    variable name the system doesn't recognize (Pydantic rejects unknown
-    names upstream; this is defense-in-depth so a stray key can't crash
-    the walk).
-    """
+def _walk_period_maps(household: dict):
+    """Yield the location and contents of each variable's period map."""
     for entity_plural, entities in (household or {}).items():
         if entity_plural == "axes" or not isinstance(entities, dict):
             continue
@@ -102,18 +95,27 @@ def _walk_variable_slots(household: dict, system):
             if not isinstance(entity_data, dict):
                 continue
             for variable_name, period_map in entity_data.items():
-                if not isinstance(period_map, dict):
-                    continue
-                variable = system.variables.get(variable_name)
-                if variable is None:
-                    continue
-                yield _VariableSlot(
-                    entity_plural=entity_plural,
-                    entity_id=entity_id,
-                    variable_name=variable_name,
-                    variable=variable,
-                    period_map=period_map,
-                )
+                if isinstance(period_map, dict):
+                    yield entity_plural, entity_id, variable_name, period_map
+
+
+def _walk_variable_slots(household: dict, system):
+    """Yield period maps for variables recognized by the system."""
+    for (
+        entity_plural,
+        entity_id,
+        variable_name,
+        period_map,
+    ) in _walk_period_maps(household):
+        variable = system.variables.get(variable_name)
+        if variable is not None:
+            yield _VariableSlot(
+                entity_plural=entity_plural,
+                entity_id=entity_id,
+                variable_name=variable_name,
+                variable=variable,
+                period_map=period_map,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -944,38 +946,25 @@ class PolicyEngineCountry:
     def _axes_result_values_standard(
         self, result, count_entities: int, entity_index: int, variable
     ) -> list:
-        """Reshape an axes-scan result into this entity's value list.
-
-        Decode enum names before reshaping. Keep the existing float cast for
-        every other value type so numerical axes results retain their stable
-        API representation.
-        """
+        """Reshape an axes-scan result into this entity's value list."""
         if variable.value_type == Enum:
-            return (
-                result.decode_to_str()
-                .reshape((-1, count_entities))
-                .T[entity_index]
-                .tolist()
-            )
+            result = result.decode_to_str()
+        elif variable.value_type is str:
+            result = result.astype(str)
+        else:
+            result = result.astype(float)
 
-        values = (
-            result.astype(float)
-            .reshape((-1, count_entities))
-            .T[entity_index]
-            .tolist()
-        )
-        if any(math.isinf(value) for value in values):
-            raise ValueError("Infinite value")
-        return values
+        values = result.reshape((-1, count_entities)).T[entity_index].tolist()
+        if variable.value_type in (Enum, str):
+            return values
+        return [_json_result_float(value) for value in values]
 
     def _axes_result_values_uk(
         self, result, count_entities: int, entity_index: int, variable
     ) -> list:
         """UK axes results: enums arrive as decoded string arrays.
 
-        The wrapper Simulation decodes enum results before returning, so
-        the standard float cast would raise and the axes error handler
-        would silently null the slot; return the names instead.
+        The wrapper Simulation decodes enum results before returning.
         """
         if variable.value_type == Enum:
             return (
@@ -1030,74 +1019,52 @@ class PolicyEngineCountry:
             variable_name,
             period,
         ) in requested_computations:
-            try:
-                variable = system.get_variable(variable_name)
-                result = simulation.calculate(variable_name, period)
+            variable = system.get_variable(variable_name)
+            result = simulation.calculate(variable_name, period)
+            entities = household[entity_plural]
+            if "axes" in household:
+                entity_index = list(entities).index(entity_id)
+                entity_result = self._axes_result_values(
+                    result, len(entities), entity_index, variable
+                )
+            else:
                 population = simulation.get_population(entity_plural)
-                if "axes" in household:
-                    count_entities = len(household[entity_plural])
-                    entity_index = 0
-                    for _entity_id in household[entity_plural].keys():
-                        if _entity_id == entity_id:
-                            break
-                        entity_index += 1
-                    household[entity_plural][entity_id][variable_name][
-                        period
-                    ] = self._axes_result_values(
-                        result, count_entities, entity_index, variable
+                entity_index = population.get_index(entity_id)
+                if variable.value_type == Enum:
+                    entity_result = self._enum_result_name(
+                        result, entity_index
                     )
+                elif variable.value_type is float:
+                    entity_result = _json_result_float(
+                        float(str(result[entity_index]))
+                    )
+                elif variable.value_type is str:
+                    entity_result = str(result[entity_index])
                 else:
-                    entity_index = population.get_index(entity_id)
-                    if variable.value_type == Enum:
-                        entity_result = self._enum_result_name(
-                            result, entity_index
-                        )
-                    elif variable.value_type is float:
-                        entity_result = float(str(result[entity_index]))
-                        # Convert infinities to JSON infinities
-                        if entity_result == float("inf"):
-                            entity_result = "Infinity"
-                        elif entity_result == float("-inf"):
-                            entity_result = "-Infinity"
-                    elif variable.value_type is str:
-                        entity_result = str(result[entity_index])
-                    else:
-                        entity_result = result.tolist()[entity_index]
+                    entity_result = result.tolist()[entity_index]
 
-                    household[entity_plural][entity_id][variable_name][
-                        period
-                    ] = entity_result
-            except Exception as e:
-                if "axes" in household:
-                    pass
-                else:
-                    household[entity_plural][entity_id][variable_name][
-                        period
-                    ] = None
-                    print(
-                        f"Error computing {variable_name} for {entity_id}: {e}"
-                    )
+            entities[entity_id][variable_name][period] = entity_result
 
         return household
 
 
+def _json_result_float(value: float) -> float | str | None:
+    if math.isnan(value):
+        return None
+    if math.isinf(value):
+        return "Infinity" if value > 0 else "-Infinity"
+    return value
+
+
 def get_requested_computations(household: dict):
-    requested_computations = dpath.search(
-        household,
-        "*/*/*/*",
-        afilter=lambda t: t is None,
-        yielded=True,
-    )
-    requested_computation_data = []
-
-    for computation in requested_computations:
-        path = computation[0]
-        entity_plural, entity_id, variable_name, period = path.split("/")
-        requested_computation_data.append(
-            (entity_plural, entity_id, variable_name, period)
+    return [
+        (entity_plural, entity_id, variable_name, period)
+        for entity_plural, entity_id, variable_name, period_map in _walk_period_maps(
+            household
         )
-
-    return requested_computation_data
+        for period, value in period_map.items()
+        if value is None
+    ]
 
 
 COUNTRIES = {

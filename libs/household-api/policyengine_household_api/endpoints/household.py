@@ -237,6 +237,22 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
         result: dict
         with segment(SegmentName.CALCULATION):
             result = country.calculate(household_json, policy_json)
+        response_body = dict(
+            status="ok",
+            message=None,
+            result=result,
+            policyengine_bundle=dict(country.policyengine_bundle),
+        )
+
+        warning_messages = [w.message for w in deprecation_warnings] + [
+            w.message for w in period_warnings
+        ]
+        if warning_messages:
+            # Serialize to strings on the wire; the structured dataclasses
+            # stay available for any future caller that wants the fields.
+            response_body["warnings"] = warning_messages
+
+        return _json_response(response_body, status=200)
     except Exception as e:
         logging.exception(e)
         record_error(e, handled=True, status_code=500)
@@ -249,25 +265,8 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
             status=500,
         )
 
-    response_body = dict(
-        status="ok",
-        message=None,
-        result=result,
-        policyengine_bundle=dict(country.policyengine_bundle),
-    )
-
-    warning_messages = [w.message for w in deprecation_warnings] + [
-        w.message for w in period_warnings
-    ]
-    if warning_messages:
-        # Serialize to strings on the wire; the structured dataclasses
-        # stay available for any future caller that wants the fields.
-        response_body["warnings"] = warning_messages
-
-    return _json_response(response_body, status=200)
-
 
 def _json_response(payload: dict, *, status: int) -> Response:
     with segment(SegmentName.RESPONSE_SERIALIZATION):
-        body = json.dumps(payload)
+        body = json.dumps(payload, allow_nan=False)
     return Response(body, status, mimetype="application/json")

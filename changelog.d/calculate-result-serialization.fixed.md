@@ -1,0 +1,1 @@
+Preserve literal household entity IDs and return valid JSON for non-finite calculation results. Preserve string and infinite values in axes scans, surface calculation errors, and safely serialize parameter values.
