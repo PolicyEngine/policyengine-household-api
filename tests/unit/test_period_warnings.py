@@ -11,9 +11,9 @@ The endpoint serializes the dataclasses to strings on the wire.
 import json
 
 import pytest
-from policyengine_us import CountryTaxBenefitSystem
 
 from policyengine_household_api.country import (
+    COUNTRIES,
     PartialMonthlyInputWarning,
     detect_period_warnings,
 )
@@ -21,10 +21,31 @@ from policyengine_household_api.country import (
 
 @pytest.fixture(scope="module")
 def us_system():
-    return CountryTaxBenefitSystem()
+    return COUNTRIES["us"].tax_benefit_system
 
 
 class TestDetectPeriodWarnings:
+    @pytest.mark.parametrize(
+        "annual_input,output_key,expected_months",
+        [(None, "year:2026", [(1,)]), (12, "2026", [])],
+    )
+    def test_calendar_aliases_use_the_same_warning_year(
+        self, us_system, annual_input, output_key, expected_months
+    ):
+        household = {
+            "spm_units": {
+                "spm_unit_1": {
+                    "snap_earned_income": {
+                        "year:2026": annual_input,
+                        "2026-1": 2,
+                    },
+                    "snap": {output_key: None},
+                }
+            }
+        }
+        warnings = detect_period_warnings(household, us_system)
+        assert [warning.months_set for warning in warnings] == expected_months
+
     def test__monthly_input_with_annual_output__warns(self, us_system):
         # The classic pitfall: only Jan keyed, but annual output requested.
         household = {
@@ -142,6 +163,7 @@ class TestDetectPeriodWarnings:
         # And the rendered message lists them in that same chronological order.
         assert "(2026-01, 2026-03, 2026-06)" in warning.message
         assert "3 of 12" in warning.message
+        assert "can affect the annual result" in warning.message
 
     def test__many_months_set__sample_truncates_to_three_with_ellipsis(
         self, us_system
@@ -368,3 +390,24 @@ class TestEndpointAttachesWarnings:
         assert "Invalid period key" in body["message"]
         assert "not-a-period" in body["message"]
         assert "snap_earned_income" in body["message"]
+
+    @pytest.mark.parametrize(
+        "key", ["year:2024:2", "month:2024-01:3", "2024-01-01", "ETERNITY"]
+    )
+    def test__unsupported_core_period_key_returns_400(self, client, key):
+        from tests.fixtures.country import (
+            valid_household_requesting_ctc_calculation,
+        )
+
+        household = {
+            **valid_household_requesting_ctc_calculation,
+            "spm_units": {
+                "spm_unit": {
+                    "members": ["you"],
+                    "snap_earned_income": {key: 12},
+                }
+            },
+        }
+        response = client.post("/us/calculate", json={"household": household})
+        assert response.status_code == 400
+        assert f"Invalid period key `{key}`" in response.get_json()["message"]

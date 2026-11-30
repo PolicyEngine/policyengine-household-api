@@ -9,21 +9,220 @@ with real variables from the policyengine-us system so the value-type
 branch (numeric vs. bool/str/enum) is exercised end-to-end.
 """
 
+from copy import deepcopy
+from math import fsum
+
 import pytest
-from policyengine_us import CountryTaxBenefitSystem
+from hypothesis import example, given, settings, strategies as st
+from policyengine_core.periods import period
 
 from policyengine_household_api.country import (
-    PolicyEngineCountry,
+    COUNTRIES,
     _normalize_period_keys,
     validate_period_budgets,
     validate_period_keys,
 )
-from tests.fixtures.country import country_id_us, country_package_name_us
 
 
 @pytest.fixture(scope="module")
 def us_system():
-    return CountryTaxBenefitSystem()
+    return COUNTRIES["us"].tax_benefit_system
+
+
+_YEARS = ("2026", "2027")
+_MONTH_KEYS = {
+    year: tuple(f"{year}-{month:02d}" for month in range(1, 13))
+    for year in _YEARS
+}
+_PERIOD_KEYS = (*_YEARS, *_MONTH_KEYS["2026"], *_MONTH_KEYS["2027"])
+_AMOUNTS = st.integers(-(10**6), 10**6).map(lambda cents: cents / 100)
+_MONTHLY_VALUES = st.one_of(
+    _AMOUNTS, st.none(), st.booleans(), st.sampled_from(["0", "1", "-2"])
+)
+_UNSUPPORTED_KEYS = (
+    "year:2026:2",
+    "month:2026-01:3",
+    "year:2026-02",
+    "month:2026-01-02",
+    "2026-01-01",
+    "ETERNITY",
+)
+
+
+def _income_household(period_map):
+    return {"spm_units": {"spm_unit_1": {"snap_earned_income": period_map}}}
+
+
+@settings(max_examples=200)
+@given(
+    income=st.dictionaries(
+        st.sampled_from(
+            (*_PERIOD_KEYS, "year:2026", "2026-1", "month:2027-01")
+        ),
+        _MONTHLY_VALUES,
+        max_size=12,
+    ),
+    incarcerated=st.dictionaries(
+        st.sampled_from(_PERIOD_KEYS), st.none() | st.booleans(), max_size=12
+    ),
+    employment=st.dictionaries(
+        st.sampled_from(_PERIOD_KEYS), st.none() | _AMOUNTS, max_size=12
+    ),
+)
+@example(
+    income={"year:2026": 12, "2026": None, "2026-01": None, "2027": None},
+    incarcerated={"2026": True, "2026-01": None, "2027": False},
+    employment={"2026": 12, "2027": None},
+)
+def test_accepted_period_maps_normalize_idempotently(
+    us_system, income, incarcerated, employment
+):
+    household = _income_household(income)
+    household["people"] = {
+        "person_1": {
+            "is_incarcerated": incarcerated,
+            "employment_income": employment,
+        }
+    }
+    original = deepcopy(household)
+    validate_period_keys(household, us_system)
+    validate_period_budgets(household, us_system)
+    normalized = _normalize_period_keys(household, us_system)
+    assert household == original
+    assert _normalize_period_keys(normalized, us_system) == normalized
+
+    person = normalized["people"]["person_1"]
+    assert person["employment_income"] == employment
+    for given_map, expanded in (
+        (income, normalized["spm_units"]["spm_unit_1"]["snap_earned_income"]),
+        (incarcerated, person["is_incarcerated"]),
+    ):
+        assert all(
+            key in expanded for key, v in given_map.items() if v is None
+        )
+        assert all(
+            value is None
+            for key, value in expanded.items()
+            if period(key).unit == "year"
+        )
+
+
+@settings(max_examples=200)
+@given(
+    annual_2026=_AMOUNTS,
+    annual_2027=_AMOUNTS,
+    months_2026=st.dictionaries(
+        st.sampled_from(_MONTH_KEYS["2026"]), _MONTHLY_VALUES, max_size=11
+    ),
+    months_2027=st.dictionaries(
+        st.sampled_from(_MONTH_KEYS["2027"]), _MONTHLY_VALUES, max_size=11
+    ),
+)
+@example(
+    annual_2026=0,
+    annual_2027=0,
+    months_2026={"2026-01": "1"},
+    months_2027={"2027-01": True, "2027-02": None},
+)
+@example(
+    annual_2026=1,
+    annual_2027=0,
+    months_2026={"2026-01": 10**16},
+    months_2027={},
+)
+def test_partial_monthly_overrides_conserve_each_annual_total(
+    us_system, annual_2026, annual_2027, months_2026, months_2027
+):
+    household = _income_household(
+        {
+            "2026": annual_2026,
+            "2027": annual_2027,
+            **months_2026,
+            **months_2027,
+        }
+    )
+    normalized = _normalize_period_keys(household, us_system)
+    expanded = normalized["spm_units"]["spm_unit_1"]["snap_earned_income"]
+    for year, total, months in (
+        ("2026", annual_2026, months_2026),
+        ("2027", annual_2027, months_2027),
+    ):
+        assert fsum(float(expanded[key]) for key in _MONTH_KEYS[year]) == (
+            pytest.approx(total, rel=1e-12, abs=1e-8)
+        )
+        for key, value in months.items():
+            if value is not None:
+                assert type(expanded[key]) is type(value)
+                assert expanded[key] == value
+
+
+@settings(max_examples=200)
+@given(
+    cents=st.lists(st.integers(-(10**6), 10**6), min_size=12, max_size=12),
+    delta=st.sampled_from([0, -1, 1]),
+    january=st.sampled_from(["numeric", "missing", "null", "string", "bool"]),
+)
+@example(cents=[10, 20] + [0] * 10, delta=0, january="numeric")
+@example(cents=[10, 20] + [0] * 10, delta=1, january="numeric")
+@example(cents=[100] + [0] * 11, delta=1, january="string")
+@example(cents=[100] + [0] * 11, delta=-1, january="bool")
+def test_budget_rejects_exactly_full_months_with_different_decimal_total(
+    us_system, cents, delta, january
+):
+    months = dict(zip(_MONTH_KEYS["2026"], (c / 100 for c in cents)))
+    expected_cents = sum(cents)
+    if january in ("missing", "null"):
+        expected_cents -= cents[0]
+        months.pop("2026-01")
+        if january == "null":
+            months["2026-01"] = None
+    elif january in ("string", "bool"):
+        expected_cents += 100 - cents[0]
+        months["2026-01"] = "1" if january == "string" else True
+    months["2026"] = (expected_cents + delta) / 100
+    household = _income_household(months)
+    if january in ("missing", "null") or delta == 0:
+        validate_period_budgets(household, us_system)
+        _normalize_period_keys(household, us_system)
+    else:
+        with pytest.raises(ValueError, match="Inconsistent input"):
+            validate_period_budgets(household, us_system)
+
+
+@settings(max_examples=200)
+@given(key=st.sampled_from(_UNSUPPORTED_KEYS), value=st.none() | _AMOUNTS)
+def test_unsupported_core_keys_are_rejected_for_monthly_variables(
+    us_system, key, value
+):
+    assert period(key) is not None
+    with pytest.raises(ValueError, match="Invalid period key"):
+        validate_period_keys(_income_household({key: value}), us_system)
+
+
+def test_eternity_key_on_eternity_defined_variable(us_system):
+    household = {
+        "people": {"person_1": {"is_household_head": {"ETERNITY": True}}}
+    }
+    validate_period_keys(household, us_system)
+    assert _normalize_period_keys(household, us_system) == household
+
+
+def test_single_calendar_aliases_share_one_annual_budget(us_system):
+    household = _income_household({"year:2026": 12, "2026-01": 1, "2026-1": 6})
+    validate_period_keys(household, us_system)
+    validate_period_budgets(household, us_system)
+    expanded = _normalize_period_keys(household, us_system)["spm_units"][
+        "spm_unit_1"
+    ]["snap_earned_income"]
+    assert expanded["2026-01"] == 6
+    assert fsum(expanded.values()) == pytest.approx(12)
+
+
+def test_large_explicit_months_do_not_hide_a_budget_mismatch(us_system):
+    months = dict.fromkeys(_MONTH_KEYS["2026"], 0)
+    months.update({"2026": 10**16, "2026-01": 10**16, "2026-02": 1})
+    with pytest.raises(ValueError, match="10000000000000001"):
+        validate_period_budgets(_income_household(months), us_system)
 
 
 # ---------------------------------------------------------------------------
@@ -599,7 +798,7 @@ _SNAP_MATRIX_IDS = [
 
 @pytest.fixture(scope="module")
 def us_country():
-    return PolicyEngineCountry(country_package_name_us, country_id_us)
+    return COUNTRIES["us"]
 
 
 class TestSnapInputOutputMatrix:
