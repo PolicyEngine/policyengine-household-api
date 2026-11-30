@@ -109,10 +109,14 @@ testing namespace, smoke-checks the gateway, and runs the load-test harness.
 The gateway applies the household API's request rate limits per caller
 before forwarding requests (`policyengine_household_failover/rate_limits.py`;
 limits and settings are listed in `projects/cloud-run-failover-api/README.md`).
-It marks every forwarded request with `gateway_rate_limited`, and the
-household app skips its own Flask-Limiter limits for marked requests, because
-workers replay every caller's request from `127.0.0.1`. Unmarked requests keep
-the app's limits, so workers deployed before the gateway stay limited.
+It sets `gateway_rate_limited` only on requests it counted against a rule,
+or on every request when its limits are turned off, and the household app
+skips its own Flask-Limiter limits for marked requests, because workers
+replay every caller's request from `127.0.0.1`. Unmarked requests keep the
+app's limits: workers deployed before the gateway stay limited, and a
+request the gateway's route matching misses is still limited by the worker.
+The gateway also rejects decoded paths containing `?`, `#` or control
+characters, which workers would route to a different view.
 
 - Keep the gateway's route rules in step with the `@limiter.limit`
   decorators in `policyengine_household_api.api`.

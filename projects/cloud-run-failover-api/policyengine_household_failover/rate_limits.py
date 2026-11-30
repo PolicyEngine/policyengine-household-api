@@ -34,6 +34,7 @@ TRUSTED_PROXY_COUNT_ENV = "HOUSEHOLD_FAILOVER_TRUSTED_PROXY_COUNT"
 DEFAULT_TRUSTED_PROXY_COUNT = 1
 
 AUTH0_CLIENT_ID_CONTEXT_KEY = "auth0_client_id"
+COUNTED_RULE_CONTEXT_KEY = "gateway_rate_limit_rule"
 RATE_LIMIT_HEADER_NAMES = (
     "X-RateLimit-Limit",
     "X-RateLimit-Remaining",
@@ -110,6 +111,7 @@ def install_gateway_rate_limits(
 
         caller_key = _caller_key(rule, request, config.trusted_proxy_count)
         allowed = rate_limiter.hit(rule.limit, rule.name, caller_key)
+        setattr(g, COUNTED_RULE_CONTEXT_KEY, rule.name)
         window = rate_limiter.get_window_stats(
             rule.limit, rule.name, caller_key
         )
@@ -137,6 +139,38 @@ def install_gateway_rate_limits(
         for name, value in g.get("rate_limit_headers", {}).items():
             response.headers[name] = value
         return response
+
+
+def path_is_reinterpreted_by_workers(path: str) -> bool:
+    """Return whether a worker would route this decoded path differently.
+
+    Gunicorn percent-decodes the path, so ``/us/calculate_demo%3F`` arrives
+    as ``/us/calculate_demo?`` and matches no gateway rule. Workers replay
+    the path through Flask's test client, which splits it at ``?``, drops a
+    ``#`` fragment and strips tabs and newlines, so the same request would
+    reach the ``calculate_demo`` view. No household API route uses these
+    characters, so the gateway rejects such paths instead of forwarding them.
+    """
+
+    return any(
+        character in "?#" or ord(character) < 0x20 or ord(character) == 0x7F
+        for character in path
+    )
+
+
+def workers_may_skip_rate_limits(config: GatewayRateLimitConfig) -> bool:
+    """Return whether the worker may skip its own limits for this request.
+
+    True only when this request was counted against a gateway rule, or when
+    the gateway's limits are turned off. Any request the gateway did not
+    recognize keeps the worker's limits, so a difference between the
+    gateway's route matching and the worker's routing cannot remove every
+    limit.
+    """
+
+    if not config.enabled:
+        return True
+    return g.get(COUNTED_RULE_CONTEXT_KEY) is not None
 
 
 def rate_limit_rule_for(method: str, path: str) -> RateLimitRule | None:

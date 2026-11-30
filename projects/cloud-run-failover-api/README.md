@@ -30,9 +30,16 @@ Counts are kept in each gateway process's memory, so a caller's effective
 allowance is the limit multiplied by the number of gateway processes that
 receive its requests (Cloud Run instances times Gunicorn workers).
 
-Every request the gateway forwards carries `gateway_rate_limited`, and the
-household app skips its own limits for those requests: workers replay every
-caller's request from `127.0.0.1`, so the app cannot count callers there.
+The gateway sets `gateway_rate_limited` on a forwarded request only when it
+counted that request against one of these limits, or when its limits are
+turned off. The household app skips its own limits for those requests:
+workers replay every caller's request from `127.0.0.1`, so the app cannot
+count callers there. Every other request keeps the app's limits.
+
+The gateway rejects a path that contains `?`, `#` or a control character
+after percent-decoding (for example `/us/calculate_demo%3F`) with HTTP `400`
+and JSON code `invalid_path`. Workers would split or strip those characters
+and route the request to a limited view that the gateway did not match.
 
 Configuration (non-secret, passed through `--env-vars-file`):
 

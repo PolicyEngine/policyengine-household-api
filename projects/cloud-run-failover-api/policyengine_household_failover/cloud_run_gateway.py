@@ -45,6 +45,8 @@ from policyengine_household_failover.rate_limits import (
     GatewayRateLimitConfig,
     gateway_rate_limit_config_from_env,
     install_gateway_rate_limits,
+    path_is_reinterpreted_by_workers,
+    workers_may_skip_rate_limits,
 )
 from policyengine_household_failover.slack_notifications import (
     ALERT_EVENTS as SLACK_ALERT_EVENTS,
@@ -435,6 +437,16 @@ def create_gateway_app(
     )
 
     @app.before_request
+    def _reject_paths_workers_would_route_differently() -> Response | None:
+        if not path_is_reinterpreted_by_workers(request.path):
+            return None
+        return json_error_response(
+            "Request path contains an encoded '?', '#' or control character",
+            400,
+            code="invalid_path",
+        )
+
+    @app.before_request
     def _set_authenticated_client_log_attribute() -> None:
         authorization = request.headers.get("Authorization")
         if not authorization:
@@ -535,9 +547,10 @@ def create_gateway_app(
                 body=body,
                 route=resolved,
             )
-            # Rate limits are applied per caller above, so workers skip
-            # theirs, which cannot tell callers apart.
-            payload[GATEWAY_RATE_LIMITED_PAYLOAD_KEY] = True
+            # Workers skip their own limits, which cannot tell callers apart,
+            # only for requests counted per caller above.
+            if workers_may_skip_rate_limits(rate_limits):
+                payload[GATEWAY_RATE_LIMITED_PAYLOAD_KEY] = True
             response, backend = _route_to_backend(
                 resolved,
                 payload,
