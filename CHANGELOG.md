@@ -1,3 +1,10 @@
+## [0.34.1] - 2026-12-01
+
+### Fixed
+
+- Applied request rate limits per caller in the Cloud Run gateway, counting by Auth0 client ID or client IP. Modal and Cloud Run workers skip their own limits, which counted every caller as `127.0.0.1`, for requests the gateway has already counted. The gateway rejects request paths that contain an encoded `?`, `#` or control character.
+
+
 ## [0.34.0] - 2026-11-24
 
 ### Added
