@@ -1,1 +1,1 @@
-Reject malformed JWT headers when reading the signing key ID for JWKS refresh.
+Require unpadded base64url and reject excessively nested JSON when reading JWT headers for signing key selection.

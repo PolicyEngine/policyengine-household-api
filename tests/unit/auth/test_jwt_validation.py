@@ -130,11 +130,24 @@ def test_token_key_id_rejects_wrong_segment_count(tail):
 
 @pytest.mark.parametrize(
     "encoded_header",
-    ["A", "eyJraWQiOiJhYiJ9!", "eyJraWQiOiI/In0"],
-    ids=["invalid-length", "invalid-character", "non-url-safe-alphabet"],
+    ["A", "eyJraWQiOiJhYiJ9!", "eyJraWQiOiI/In0", "eyJraWQiOiJrIn0="],
+    ids=[
+        "invalid-length",
+        "invalid-character",
+        "non-url-safe-alphabet",
+        "padded-header",
+    ],
 )
 def test_token_key_id_rejects_bad_base64(encoded_header):
     assert _token_key_id(f"{encoded_header}.payload.signature") is None
+
+
+def test_token_key_id_accepts_unpadded_base64url():
+    header = b'{"alg":"RS256","kid":"a~aa?"}'
+    encoded_header = base64.urlsafe_b64encode(header).rstrip(b"=").decode()
+
+    assert "-" in encoded_header and "_" in encoded_header
+    assert _token_key_id(f"{encoded_header}.payload.signature") == "a~aa?"
 
 
 @pytest.mark.parametrize(
