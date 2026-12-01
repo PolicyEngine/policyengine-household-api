@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from base64 import b64decode
+from base64 import b64decode, urlsafe_b64encode
 from collections.abc import Mapping
 import json
 import logging
@@ -129,6 +129,12 @@ def _token_key_id(token_string: str) -> str | None:
         decoded_header = b64decode(
             encoded_header + padding, altchars=b"-_", validate=True
         )
+        # The decoder alone accepts nonzero unused bits in partial groups.
+        if padding and (
+            urlsafe_b64encode(decoded_header).rstrip(b"=").decode()
+            != encoded_header
+        ):
+            return None
         header = json.loads(decoded_header.decode())
     except (ValueError, RecursionError):
         return None

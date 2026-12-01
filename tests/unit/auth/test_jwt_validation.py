@@ -130,12 +130,21 @@ def test_token_key_id_rejects_wrong_segment_count(tail):
 
 @pytest.mark.parametrize(
     "encoded_header",
-    ["A", "eyJraWQiOiJhYiJ9!", "eyJraWQiOiI/In0", "eyJraWQiOiJrIn0="],
+    [
+        "A",
+        "eyJraWQiOiJhYiJ9!",
+        "eyJraWQiOiI/In0",
+        "eyJraWQiOiJrIn0=",
+        "eyJraWQiOiJrIn1",
+        "eyJraWQiOiJhYmMifR",
+    ],
     ids=[
         "invalid-length",
         "invalid-character",
         "non-url-safe-alphabet",
         "padded-header",
+        "nonzero-two-unused-bits",
+        "nonzero-four-unused-bits",
     ],
 )
 def test_token_key_id_rejects_bad_base64(encoded_header):
