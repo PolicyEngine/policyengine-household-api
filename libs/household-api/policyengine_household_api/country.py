@@ -321,13 +321,11 @@ def _is_numeric_value_type(variable) -> bool:
 
 
 def validate_period_budgets(household: dict, system) -> None:
-    """Reject requests where all 12 monthly inputs disagree with the annual.
+    """Validate annual totals and the amount to assign to each unset month.
 
-    For numeric MONTH-defined variables, partners may send both a year key
-    (the annual total) and one or more monthly overrides. If all 12 months
-    are explicit, compare their sum to the annual total using the decimal
-    representations of the numbers. Otherwise, distribute any remainder
-    across the unset months, even when it is negative.
+    Quoted annual amounts on numeric variables use the engine's numeric
+    coercion. With 12 explicit months, compare decimal amounts. Otherwise,
+    check that each unset month's share can be represented as a float.
     """
     for slot in _walk_variable_slots(household, system):
         if slot.variable.definition_period != "month":
@@ -343,15 +341,19 @@ def _check_year_budget(slot: _VariableSlot) -> None:
     for period_key, value in period_map.items():
         if not _is_year_key(period_key):
             continue
-        if not _is_numeric(value):
+        annual_value = _annual_budget_value(value, slot.variable, period_key)
+        if annual_value is None:
             continue
         explicit_months = _explicit_month_values(
             period_map, period_key, slot.variable
         )
         if len(explicit_months) < 12:
+            _monthly_budget_share(
+                annual_value, explicit_months, slot.variable_name, period_key
+            )
             continue
         explicit_sum = sum(explicit_months)
-        if explicit_sum != Fraction(str(value)):
+        if explicit_sum != annual_value:
             raise ValueError(
                 f"Inconsistent input: monthly values for `{slot.variable_name}` on "
                 f"`{slot.entity_plural}/{slot.entity_id}` in {period_key} sum to "
@@ -371,14 +373,11 @@ def _normalize_period_keys(household: dict, system) -> dict:
 
     Behavior per value type:
 
-    - **numeric**: the year value is treated as the annual total. Any
-      explicit monthly values for the same year are preserved (they
-      override that month) and the remainder ``V − sum(explicit)`` is
-      split evenly across the unset months as a raw float — matches
-      v1's ``163.63637``-style emission. Rounding here would introduce
-      drift the engine sums back differently.
-    - **boolean / string / enum**: the year value is broadcast unchanged
-      to the unset months. Explicit monthly values still override.
+    - **numeric totals**: numbers and quoted numeric inputs on numeric
+      variables supply the annual total. Explicit monthly inputs override
+      those months and the remainder is split evenly as a float.
+    - **broadcast inputs**: other year values are copied to unset months.
+      Explicit monthly values still override.
     - **null (output request)**: the YEAR key is left alone for the engine
       to calculate the annual result.
 
@@ -407,13 +406,35 @@ def _expand_year_keys_in_place(period_map: dict, variable) -> None:
             continue
         value = period_map[period_key]
         if value is None:
-            # Output request — keep the YEAR key so the engine sums the months.
             continue
-        year = period_key
-        if is_numeric and _is_numeric(value):
-            _distribute_numeric_year_value(period_map, year, value, variable)
+        annual_value = (
+            _annual_budget_value(value, variable, period_key)
+            if is_numeric
+            else None
+        )
+        if annual_value is not None:
+            _distribute_numeric_year_value(
+                period_map, period_key, annual_value, variable
+            )
         else:
-            _broadcast_year_value(period_map, year, value)
+            _broadcast_year_value(period_map, period_key, value)
+
+
+def _numeric_budget_value(value, variable) -> Fraction:
+    if isinstance(value, (str, bool)):
+        value = variable.check_set_value(value)
+    return Fraction(str(value))
+
+
+def _annual_budget_value(value, variable, year: str) -> Fraction | None:
+    if not _is_numeric(value) and not isinstance(value, str):
+        return None
+    try:
+        return _numeric_budget_value(value, variable)
+    except (ValueError, ArithmeticError) as error:
+        raise ValueError(
+            f"Expected a finite annual amount for `{variable.name}` in {year}."
+        ) from error
 
 
 def _explicit_month_values(
@@ -423,30 +444,43 @@ def _explicit_month_values(
     values = []
     for month in range(1, 13):
         value = period_map.get(f"{year}-{month:02d}")
+        if not _is_numeric(value) and not isinstance(value, (str, bool)):
+            continue
         try:
-            if isinstance(value, (str, bool)):
-                value = variable.check_set_value(value)
-            elif not _is_numeric(value):
-                continue
-            values.append(Fraction(str(value)))
+            values.append(_numeric_budget_value(value, variable))
         except (ValueError, ArithmeticError):
             # Leave invalid inputs for the engine's input validation.
             continue
     return values
 
 
+def _monthly_budget_share(
+    annual_value: Fraction,
+    explicit_months: list[Fraction],
+    variable_name: str,
+    year: str,
+) -> float:
+    remainder = annual_value - sum(explicit_months)
+    try:
+        return float(remainder / (12 - len(explicit_months)))
+    except OverflowError as error:
+        raise ValueError(
+            f"Monthly remainder for `{variable_name}` in {year} exceeds the float range."
+        ) from error
+
+
 def _distribute_numeric_year_value(
-    period_map: dict, year: str, annual_value: int | float, variable
+    period_map: dict, year: str, annual_value: Fraction, variable
 ) -> None:
     """Subtract explicit overrides and split the remainder across unset months."""
     explicit_months = _explicit_month_values(period_map, year, variable)
     del period_map[year]
 
-    unset_count = 12 - len(explicit_months)
-    if not unset_count:
+    if len(explicit_months) == 12:
         return
-    remainder = Fraction(str(annual_value)) - sum(explicit_months)
-    per_unset = float(remainder / unset_count)
+    per_unset = _monthly_budget_share(
+        annual_value, explicit_months, variable.name, year
+    )
     for month in range(1, 13):
         month_key = f"{year}-{month:02d}"
         if period_map.get(month_key) is None:

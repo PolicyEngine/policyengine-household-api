@@ -124,11 +124,12 @@ Pick one cadence per request and use it everywhere:
 | A specific month | `{"2026-01": V}`   | `{"2026-01": null}`    |
 
 If you only think in yearly amounts, use year keys for everything — including
-monthly variables. For numeric inputs, the API treats the year value as the
-annual total and distributes it as `V/12` across the 12 months before the
-engine runs. Booleans, strings, and enums are broadcast unchanged across
-months. For an annual output, the engine sums monthly flows and selects
-December's value for monthly stocks.
+monthly variables. For numeric monthly variables, numbers and quoted numeric
+inputs such as `"1200"` supply the annual total. Quoted values use the
+engine's numeric coercion. The API distributes the total as `V/12` across the
+12 months before the engine runs. Boolean, string, and enum variables
+broadcast the annual value across months. For an annual output, the engine
+sums monthly flows and selects December's value for monthly stocks.
 
 If you need per-month variation, key both the input and the output to the
 same month.
@@ -161,10 +162,11 @@ explicit and the monthly values don't sum to the annual total. The check uses
 the decimal representations of the numbers so that values such as `0.1` and
 `0.2` add up to `0.3`. On numeric variables, the budget includes monthly
 strings and booleans that the engine can coerce to numbers. With 0 to 11
-explicit months, the API distributes the remainder across the unset months,
-even when it is negative. An output-request `null` does not count as an
-input. In `{"2026": 1200, "2026-06": null}`, the year supplies June's
-value and the result includes that value at `"2026-06"`.
+explicit months, the API distributes the remainder across the unset months as
+floating-point values, even when it is negative. If a monthly share exceeds
+the float range, the API returns a 400. An output-request `null` does not
+count as an input. In `{"2026": 1200, "2026-06": null}`, the year supplies
+June's value and the result includes that value at `"2026-06"`.
 
 ### What goes wrong when you mix shapes
 

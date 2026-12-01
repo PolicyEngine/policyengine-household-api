@@ -53,6 +53,13 @@ def _income_household(period_map):
     return {"spm_units": {"spm_unit_1": {"snap_earned_income": period_map}}}
 
 
+def _calculate_income(client, period_map):
+    household = _income_household(period_map)
+    household["people"] = {"person_1": {}}
+    household["spm_units"]["spm_unit_1"]["members"] = ["person_1"]
+    return client.post("/us/calculate", json={"household": household})
+
+
 @settings(max_examples=200)
 @given(
     income=st.dictionaries(
@@ -223,6 +230,42 @@ def test_large_explicit_months_do_not_hide_a_budget_mismatch(us_system):
     months.update({"2026": 10**16, "2026-01": 10**16, "2026-02": 1})
     with pytest.raises(ValueError, match="10000000000000001"):
         validate_period_budgets(_income_household(months), us_system)
+
+
+@pytest.mark.parametrize(
+    "inputs,expected",
+    [
+        (
+            {"month:2026-01": 125, "2026-01": None},
+            {"month:2026-01": 125, "2026-01": 125.0},
+        ),
+        (
+            {"year:2026": "1200", "2026": None, "2026-06": "600"},
+            {
+                "year:2026": "1200",
+                "2026": pytest.approx(1200),
+                "2026-06": "600",
+            },
+        ),
+    ],
+)
+def test_input_alias_supplies_canonical_output(client, inputs, expected):
+    response = _calculate_income(client, inputs)
+    assert response.status_code == 200
+    result = response.get_json()["result"]["spm_units"]["spm_unit_1"]
+    assert result["snap_earned_income"] == expected
+
+
+def test_unrepresentable_monthly_share_returns_400(client):
+    inputs = dict.fromkeys(_MONTH_KEYS["2026"][:-1], -1e308)
+    inputs["2026"] = 1e308
+
+    response = _calculate_income(client, inputs)
+
+    assert response.status_code == 400
+    assert response.get_json()["message"] == (
+        "Monthly remainder for `snap_earned_income` in 2026 exceeds the float range."
+    )
 
 
 # ---------------------------------------------------------------------------

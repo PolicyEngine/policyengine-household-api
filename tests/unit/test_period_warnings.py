@@ -336,7 +336,8 @@ class TestEndpointAttachesWarnings:
         body = json.loads(response.data)
         assert "warnings" not in body
 
-    def test__inconsistent_full_year_returns_400(self, client):
+    @pytest.mark.parametrize("annual_value", [1200, "1200"])
+    def test__inconsistent_full_year_returns_400(self, client, annual_value):
         # All 12 months explicit AND sum != annual → 400 ("Inconsistent
         # input"). Mirrors policyengine-core's
         # ``set_input_divide_by_period`` raise. Partial-month overruns
@@ -346,7 +347,7 @@ class TestEndpointAttachesWarnings:
         )
 
         explicit = {f"2024-{m:02d}": 50 for m in range(1, 13)}
-        explicit["2024"] = 1200  # monthlies sum to $600
+        explicit["2024"] = annual_value  # monthlies sum to $600
         household = {
             **valid_household_requesting_ctc_calculation,
             "spm_units": {
