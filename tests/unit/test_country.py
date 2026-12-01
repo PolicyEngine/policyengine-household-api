@@ -417,6 +417,41 @@ def test_calculate_axes_preserve_string_results(
     assert people["q"][variable]["2024"] == ["q-low", "q-high"]
 
 
+def test_calculate_axes_account_for_implicitly_added_group(client):
+    response = client.post(
+        "/us/calculate",
+        json={
+            "household": {
+                "people": {
+                    "p": {"age": {"2024": 40}},
+                    "q": {"employment_income": {"2024": 32}},
+                },
+                "tax_units": {
+                    "unit": {
+                        "members": ["p"],
+                        "adjusted_gross_income": {"2024": None},
+                    },
+                },
+                "axes": [
+                    [
+                        {
+                            "name": "employment_income",
+                            "period": "2024",
+                            "count": 2,
+                            "min": 100,
+                            "max": 200,
+                        }
+                    ]
+                ],
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    tax_unit = response.json["result"]["tax_units"]["unit"]
+    assert tax_unit["adjusted_gross_income"]["2024"] == [100.0, 200.0]
+
+
 @pytest.mark.parametrize("with_axes", [False, True])
 @pytest.mark.parametrize("period", ["2024-01-01", "year:2024:2"])
 def test_calculate_rejects_incompatible_output_period(
@@ -455,6 +490,39 @@ def test_calculate_allows_monthly_output_for_annual_variable(client):
     )
 
 
+@pytest.mark.parametrize("size", [0, -1])
+def test_calculate_rejects_nonpositive_period_size(client, size):
+    period = f"year:2024:{size}"
+    response = client.post(
+        "/us/calculate",
+        json={"household": {"people": {"p": {"monthly_age": {period: None}}}}},
+    )
+
+    assert response.status_code == 400
+    assert response.json["status"] == "error"
+    assert f"Invalid period key `{period}`" in response.json["message"]
+
+
+def test_calculate_reports_a_missing_prerequisite(client):
+    response = client.post(
+        "/us/calculate",
+        json={
+            "household": {
+                "people": {"p": {"relative_wage_change": {"2024": None}}},
+            },
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.json == {
+        "status": "error",
+        "message": (
+            "`relative_wage_change` requires "
+            "`labor_supply_behavioral_response` to be requested first."
+        ),
+    }
+
+
 def test_calculate_reports_unexpected_result_errors(
     client, us_country, monkeypatch
 ):
@@ -476,7 +544,9 @@ def test_calculate_reports_unexpected_result_errors(
     assert "Unexpected calculation failure" in response.json["message"]
 
 
-@pytest.mark.parametrize("value", ["1e400", "-1e400", "NaN"])
+@pytest.mark.parametrize(
+    "value", ["1e400", "-1e400", "NaN", '"Infinity"', '"1e400"']
+)
 def test_calculate_rejects_nonfinite_inputs(client, value):
     response = client.post(
         "/us/calculate",
@@ -515,17 +585,19 @@ def test_calculate_rejects_nonfinite_axis_count(client):
     assert "`household.axes.0.0.count`" in response.json["message"]
 
 
-def test_calculate_rejects_nonfinite_policy_value(client):
+@pytest.mark.parametrize("value", [float("inf"), "Infinity", "NaN", 10**400])
+def test_calculate_rejects_nonfinite_policy_value(client, value):
     parameter_name, changes = next(iter(us_standard_deduction_reform.items()))
     period = next(iter(changes))
     response = client.post(
         "/us/calculate",
         json={
             "household": {"people": {"p": {"age": {"2024": None}}}},
-            "policy": {parameter_name: {period: float("inf")}},
+            "policy": {parameter_name: {period: value}},
         },
     )
 
     assert response.status_code == 400
     assert response.json["status"] == "error"
-    assert f"`policy.{parameter_name}.{period}`" in response.json["message"]
+    assert parameter_name in response.json["message"]
+    assert "must be a finite number" in response.json["message"]

@@ -120,6 +120,26 @@ def _walk_variable_slots(household: dict, system):
             )
 
 
+def validate_numeric_input_strings(household: dict, system) -> None:
+    """Reject non-finite literals in inputs that the model treats as numeric."""
+    for slot in _walk_variable_slots(household, system):
+        if slot.variable.value_type not in (int, float):
+            continue
+        for period_key, value in slot.period_map.items():
+            if not isinstance(value, str):
+                continue
+            try:
+                number = float(value)
+            except ValueError:
+                continue
+            if not math.isfinite(number):
+                location = (
+                    f"household.{slot.entity_plural}.{slot.entity_id}."
+                    f"{slot.variable_name}.{period_key}"
+                )
+                raise ValueError(f"`{location}` must be a finite number.")
+
+
 # ---------------------------------------------------------------------------
 # Period-key validation
 # ---------------------------------------------------------------------------
@@ -148,13 +168,13 @@ def validate_period_keys(household: dict, system) -> None:
     for slot in _walk_variable_slots(household, system):
         for period_key, value in slot.period_map.items():
             parsed = _parsed_period(period_key)
-            if parsed is None:
+            if parsed is None or parsed.size < 1:
                 raise ValueError(
                     f"Invalid period key `{period_key}` for "
                     f"`{slot.variable_name}` on "
                     f"`{slot.entity_plural}/{slot.entity_id}`. "
                     f'Expected a year (e.g. "2026") or a month '
-                    f'(e.g. "2026-01").'
+                    f'(e.g. "2026-01") with a positive duration.'
                 )
             if value is None and not _can_calculate_period(
                 parsed, slot.variable
@@ -556,6 +576,10 @@ def _cast_bool(value) -> bool:
     )
 
 
+class CalculationInputError(ValueError):
+    """A caller-correctable input error detected during calculation."""
+
+
 class PolicyEngineCountry:
     def __init__(self, country_package_name: str, country_id: str):
         self.country_package_name = country_package_name
@@ -868,7 +892,16 @@ class PolicyEngineCountry:
         if node_type in (int, float):
             # Ints are stored as floats: reform values may be fractional
             # and interpolation expects one numeric type.
-            return float(value)
+            message = (
+                f"Policy parameter `{parameter.name}` must be a finite number."
+            )
+            try:
+                number = float(value)
+            except OverflowError as error:
+                raise CalculationInputError(message) from error
+            if not math.isfinite(number):
+                raise CalculationInputError(message)
+            return number
         # Core restricts parameter values to float/int/bool/None/list;
         # lists (and any future type) coerce through their constructor.
         return node_type(value)
@@ -887,9 +920,8 @@ class PolicyEngineCountry:
         Called directly, raises ``ValueError`` for malformed period keys
         or uncastable values. The calculate endpoint validates policy
         period keys before entering its calculation handler and returns
-        those validation failures as 400 responses. Value-cast failures
-        occur inside the calculation handler and therefore surface as 500
-        responses, preserving the API's existing behavior.
+        those validation failures and non-finite numeric values as 400
+        responses. Other value-cast failures still surface as 500 responses.
         """
         if not reform:
             return None
@@ -1035,6 +1067,11 @@ class PolicyEngineCountry:
         household = json.loads(json.dumps(household))
 
         requested_computations = get_requested_computations(household)
+        scan_points = (
+            math.prod(axis[0]["count"] for axis in household["axes"])
+            if simulation.has_axes
+            else 1
+        )
 
         for (
             entity_plural,
@@ -1043,15 +1080,36 @@ class PolicyEngineCountry:
             period,
         ) in requested_computations:
             variable = system.get_variable(variable_name)
-            result = simulation.calculate(variable_name, period)
+            try:
+                result = simulation.calculate(variable_name, period)
+            except ValueError as error:
+                prerequisite = variable.requires_computation_after
+                # Core raises a plain ValueError for this particular request
+                # error. Other ValueErrors can come from model internals.
+                if prerequisite and str(error).startswith(
+                    f"Variable {variable_name} requires {prerequisite} "
+                    "to be requested first."
+                ):
+                    raise CalculationInputError(
+                        f"`{variable_name}` requires `{prerequisite}` "
+                        "to be requested first."
+                    ) from error
+                raise
             entities = household[entity_plural]
+            population = simulation.get_population(entity_plural)
             if "axes" in household:
-                entity_index = list(entities).index(entity_id)
+                # Core appends the scan point index to each expanded ID.
+                first_id = (
+                    f"{entity_id}0" if simulation.has_axes else entity_id
+                )
+                entity_index = population.get_index(first_id)
                 entity_result = self._axes_result_values(
-                    result, len(entities), entity_index, variable
+                    result,
+                    population.count // scan_points,
+                    entity_index,
+                    variable,
                 )
             else:
-                population = simulation.get_population(entity_plural)
                 entity_index = population.get_index(entity_id)
                 if variable.value_type == Enum:
                     entity_result = self._enum_result_name(

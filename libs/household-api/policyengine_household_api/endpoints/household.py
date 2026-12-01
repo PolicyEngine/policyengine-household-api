@@ -8,7 +8,9 @@ from policyengine_observability import set_attribute
 from pydantic import ValidationError
 from policyengine_household_api.country import (
     COUNTRIES,
+    CalculationInputError,
     detect_period_warnings,
+    validate_numeric_input_strings,
     validate_period_budgets,
     validate_period_keys,
     validate_policy_periods,
@@ -171,6 +173,9 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
             _validate_household_payload(country_id, household_json)
             _validate_finite_numbers(household_json, ["household"])
             _validate_axes(household_json)
+            validate_numeric_input_strings(
+                household_json, country.tax_benefit_system
+            )
     except ValueError as e:
         record_error(e, handled=True, status_code=400, include_stack=False)
         return _json_response(
@@ -273,6 +278,11 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
             response_body["warnings"] = warning_messages
 
         return _json_response(response_body, status=200)
+    except CalculationInputError as e:
+        record_error(e, handled=True, status_code=400, include_stack=False)
+        return _json_response(
+            {"status": "error", "message": str(e)}, status=400
+        )
     except Exception as e:
         logging.exception(e)
         record_error(e, handled=True, status_code=500)
