@@ -262,6 +262,9 @@ def test_input_alias_supplies_canonical_output(client, inputs, expected):
         (262144.01, 262144.01),
         ("262144.01", 262144.01),
         (262144.01, "262144.01"),
+        ("+262144.01", 262144.01),
+        (262144.01, "+262144.01"),
+        ("262144 + .01", 262144.01),
     ],
 )
 def test_quoted_decimal_matches_numeric_full_year_budget(

@@ -125,12 +125,12 @@ Pick one cadence per request and use it everywhere:
 
 If you only think in yearly amounts, use year keys for everything — including
 monthly variables. For numeric monthly variables, numbers and quoted numeric
-inputs such as `"1200"` supply the annual total. The budget uses the same
-precision for quoted numeric literals and JSON numbers. The API distributes
-the total as `V/12` across the 12 months before the engine runs. Boolean,
-string, and enum variables broadcast the annual value across months. For an
-annual output, the engine sums monthly flows and selects December's value
-for monthly stocks.
+inputs such as `"1200"` supply the annual total. Budgets compare quoted
+numeric values before conversion to the variable's storage type. Numeric
+expressions use the engine's evaluator. The API distributes the total as
+`V/12` across the 12 months before the engine runs. Boolean, string, and enum
+variables broadcast the annual value across months. For an annual output,
+the engine sums monthly flows and selects December's value for monthly stocks.
 
 If you need per-month variation, key both the input and the output to the
 same month.

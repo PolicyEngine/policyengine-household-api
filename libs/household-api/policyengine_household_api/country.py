@@ -14,6 +14,7 @@ from policyengine_core.parameters import (
 from policyengine_core.parameters import get_parameter
 from policyengine_core.model_api import Enum
 from policyengine_core.periods import instant, period as parse_period
+from policyengine_core.tools import eval_expression
 import copy
 import dpath
 import math
@@ -325,9 +326,9 @@ def _is_numeric_value_type(variable) -> bool:
 def validate_period_budgets(household: dict, system) -> None:
     """Validate annual totals and the amount to assign to each unset month.
 
-    Quoted numeric literals use the same budget precision as JSON numbers.
-    With 12 explicit months, compare decimal amounts. Otherwise, check
-    that the variable can store each unset month's share.
+    Quoted amounts are resolved before conversion to the variable's storage
+    type. With 12 explicit months, compare decimal amounts. Otherwise,
+    check that the variable can store each unset month's share.
     """
     for slot in _walk_variable_slots(household, system):
         if slot.variable.definition_period != "month":
@@ -428,12 +429,27 @@ _JSON_NUMBER = re.compile(
 
 
 def _numeric_budget_value(value, variable) -> Fraction:
-    if isinstance(value, str) and _JSON_NUMBER.fullmatch(value.strip()):
-        # Match JSON numbers before the engine narrows them to its dtype.
-        value = json.loads(value.strip())
-    elif isinstance(value, (str, bool)):
+    if isinstance(value, str):
+        value = _quoted_budget_value(value, variable)
+    elif isinstance(value, bool):
         value = variable.check_set_value(value)
     return Fraction(str(value))
+
+
+def _quoted_budget_value(value: str, variable):
+    literal = value.strip()
+    if _JSON_NUMBER.fullmatch(literal):
+        return json.loads(literal)
+
+    try:
+        evaluated = eval_expression(value)
+    except SyntaxError as error:
+        raise ValueError("Invalid quoted numeric value.") from error
+    if isinstance(evaluated, np.ndarray) and evaluated.ndim == 0:
+        evaluated = evaluated.item()
+    if _is_numeric(evaluated):
+        return evaluated
+    return variable.check_set_value(value)
 
 
 def _annual_budget_value(value, variable, year: str) -> Fraction | None:
