@@ -17,6 +17,7 @@ from authlib.jose import jwt as authlib_jwt
 from authlib.oauth2.rfc7523 import JWTBearerTokenValidator
 from joserfc.jwk import KeySet, RSAKey
 
+from policyengine_household_common import auth
 from policyengine_household_common.auth import (
     _key_set_contains_key_id,
     _token_key_id,
@@ -167,6 +168,17 @@ def test_token_key_id_accepts_unpadded_base64url():
 def test_token_key_id_rejects_malformed_header(header):
     encoded_header = base64.urlsafe_b64encode(header).rstrip(b"=").decode()
     assert _token_key_id(f"{encoded_header}.payload.signature") is None
+
+
+def test_token_key_id_handles_json_recursion_error(monkeypatch):
+    def raise_recursion_error(_header):
+        raise RecursionError("header nesting limit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(auth.json, "loads", raise_recursion_error)
+        key_id = _token_key_id("eyJraWQiOiJrIn0.payload.signature")
+
+    assert key_id is None
 
 
 @pytest.mark.parametrize(
