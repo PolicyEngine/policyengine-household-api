@@ -21,7 +21,9 @@ import math
 import numpy as np
 import re
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
+from sys import int_info
 
 
 # ---------------------------------------------------------------------------
@@ -354,14 +356,24 @@ def _check_year_budget(slot: _VariableSlot) -> None:
             _monthly_budget_share(
                 annual_value, explicit_months, slot.variable, period_key
             )
-            continue
-        explicit_sum = sum(explicit_months)
-        if explicit_sum != annual_value:
-            raise ValueError(
-                f"Inconsistent input: monthly values for `{slot.variable_name}` on "
-                f"`{slot.entity_plural}/{slot.entity_id}` in {period_key} sum to "
-                f"{explicit_sum}, which doesn't match the annual total {value}."
-            )
+        else:
+            explicit_sum = sum(explicit_months)
+            if explicit_sum != annual_value:
+                raise ValueError(
+                    f"Inconsistent input: monthly values for `{slot.variable_name}` on "
+                    f"`{slot.entity_plural}/{slot.entity_id}` in {period_key} sum to "
+                    f"{explicit_sum}, which doesn't match the annual total {value}."
+                )
+        for month_key, month_value in _explicit_month_inputs(
+            period_map, period_key
+        ):
+            try:
+                _check_budget_storage(month_value, slot.variable)
+            except (ArithmeticError, TypeError, ValueError) as error:
+                raise ValueError(
+                    f"Monthly amount for `{slot.variable_name}` in {month_key} "
+                    "is outside the supported numeric range."
+                ) from error
 
 
 def _normalize_period_keys(household: dict, system) -> dict:
@@ -430,16 +442,16 @@ _JSON_NUMBER = re.compile(
 
 def _numeric_budget_value(value, variable) -> Fraction:
     if isinstance(value, str):
-        value = _quoted_budget_value(value, variable)
-    elif isinstance(value, bool):
+        return _quoted_budget_value(value, variable)
+    if isinstance(value, bool):
         value = variable.check_set_value(value)
     return Fraction(str(value))
 
 
-def _quoted_budget_value(value: str, variable):
+def _quoted_budget_value(value: str, variable) -> Fraction:
     literal = value.strip()
     if _JSON_NUMBER.fullmatch(literal):
-        return json.loads(literal)
+        return _decimal_budget_value(Decimal(literal))
 
     try:
         evaluated = eval_expression(value)
@@ -448,8 +460,28 @@ def _quoted_budget_value(value: str, variable):
     if isinstance(evaluated, np.ndarray) and evaluated.ndim == 0:
         evaluated = evaluated.item()
     if _is_numeric(evaluated):
-        return evaluated
-    return variable.check_set_value(value)
+        try:
+            decimal = Decimal(literal)
+        except InvalidOperation:
+            return Fraction(str(evaluated))
+        return _decimal_budget_value(decimal)
+    return Fraction(str(variable.check_set_value(value)))
+
+
+def _decimal_budget_value(value: Decimal) -> Fraction:
+    if not value.is_finite():
+        raise ValueError("Expected a finite numeric amount.")
+    if value.is_zero():
+        return Fraction(0)
+
+    # Bound integer expansion for values with a large exponent or coefficient.
+    _, digits, exponent = value.as_tuple()
+    digit_limit = int_info.default_max_str_digits
+    if len(digits) > digit_limit or abs(exponent) > digit_limit:
+        raise ValueError(
+            "Quoted numeric value exceeds the supported precision."
+        )
+    return Fraction(value)
 
 
 def _annual_budget_value(value, variable, year: str) -> Fraction | None:
@@ -463,21 +495,32 @@ def _annual_budget_value(value, variable, year: str) -> Fraction | None:
         ) from error
 
 
+def _explicit_month_inputs(period_map: dict, year: str):
+    for month in range(1, 13):
+        key = f"{year}-{month:02d}"
+        value = period_map.get(key)
+        if value is not None:
+            yield key, value
+
+
 def _explicit_month_values(
     period_map: dict, year: str, variable
 ) -> list[Fraction]:
-    """Read numeric overrides, including quoted numbers and coercible values."""
     values = []
-    for month in range(1, 13):
-        value = period_map.get(f"{year}-{month:02d}")
-        if not _is_numeric(value) and not isinstance(value, (str, bool)):
-            continue
+    for key, value in _explicit_month_inputs(period_map, year):
         try:
             values.append(_numeric_budget_value(value, variable))
-        except (ValueError, ArithmeticError):
-            # Leave invalid inputs for the engine's input validation.
-            continue
+        except (ArithmeticError, TypeError, ValueError) as error:
+            raise ValueError(
+                f"Expected a finite monthly amount for `{variable.name}` in {key}."
+            ) from error
     return values
+
+
+def _check_budget_storage(value, variable) -> None:
+    with np.errstate(over="raise", invalid="raise"):
+        if not math.isfinite(variable.check_set_value(value)):
+            raise ValueError("Expected a finite stored amount.")
 
 
 def _monthly_budget_share(
@@ -489,8 +532,7 @@ def _monthly_budget_share(
     remainder = annual_value - sum(explicit_months)
     try:
         share = float(remainder / (12 - len(explicit_months)))
-        with np.errstate(over="raise", invalid="raise"):
-            variable.check_set_value(share)
+        _check_budget_storage(share, variable)
     except (ArithmeticError, ValueError) as error:
         raise ValueError(
             f"Monthly remainder for `{variable.name}` in {year} "

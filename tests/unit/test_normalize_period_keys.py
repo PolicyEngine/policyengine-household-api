@@ -9,6 +9,7 @@ with real variables from the policyengine-us system so the value-type
 branch (numeric vs. bool/str/enum) is exercised end-to-end.
 """
 
+import json
 from copy import deepcopy
 from math import fsum
 
@@ -53,11 +54,18 @@ def _income_household(period_map):
     return {"spm_units": {"spm_unit_1": {"snap_earned_income": period_map}}}
 
 
-def _calculate_income(client, period_map):
+def _income_request_household(period_map):
     household = _income_household(period_map)
     household["people"] = {"person_1": {}}
     household["spm_units"]["spm_unit_1"]["members"] = ["person_1"]
-    return client.post("/us/calculate", json={"household": household})
+    return household
+
+
+def _calculate_income(client, period_map):
+    return client.post(
+        "/us/calculate",
+        json={"household": _income_request_household(period_map)},
+    )
 
 
 @settings(max_examples=200)
@@ -278,6 +286,66 @@ def test_quoted_decimal_matches_numeric_full_year_budget(
     assert response.status_code == 200
     result = response.get_json()["result"]["spm_units"]["spm_unit_1"]
     assert result["snap_earned_income"] == inputs
+
+
+@pytest.mark.parametrize(
+    "amount", ["10000000000000000.1", "+10000000000000000.1"]
+)
+@pytest.mark.parametrize("period_key", ["2026", "2026-01"])
+def test_full_year_budget_preserves_quoted_decimal_digits(
+    client, amount, period_key
+):
+    inputs = dict.fromkeys(_MONTH_KEYS["2026"], 0)
+    inputs.update({"2026": 10**16, "2026-01": 10**16, period_key: amount})
+
+    response = _calculate_income(client, inputs)
+
+    assert response.status_code == 400
+    assert "Inconsistent input" in response.get_json()["message"]
+
+
+@pytest.mark.parametrize(
+    "amount", ["10000000000000000.1", "+10000000000000000.1"]
+)
+def test_quoted_decimal_remainder_preserves_small_share(client, amount):
+    inputs = dict.fromkeys(_MONTH_KEYS["2026"], 0)
+    inputs.update({"2026": amount, "2026-01": 10**16, "2026-12": None})
+
+    response = _calculate_income(client, inputs)
+
+    assert response.status_code == 200
+    result = response.get_json()["result"]["spm_units"]["spm_unit_1"]
+    assert result["snap_earned_income"]["2026-12"] == pytest.approx(0.1)
+
+
+@pytest.mark.parametrize("encoded_amount", ["1e309", '"Infinity"'])
+def test_nonfinite_explicit_month_returns_400(client, encoded_amount):
+    inputs = dict.fromkeys(_MONTH_KEYS["2026"], 0)
+    inputs.update({"2026": 12, "2026-01": "test_nonfinite_amount"})
+    body = json.dumps({"household": _income_request_household(inputs)})
+    body = body.replace('"test_nonfinite_amount"', encoded_amount)
+
+    response = client.post(
+        "/us/calculate", data=body, content_type="application/json"
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["message"] == (
+        "Expected a finite monthly amount for `snap_earned_income` in 2026-01."
+    )
+
+
+def test_explicit_month_outside_model_range_returns_400(client):
+    inputs = dict.fromkeys(_MONTH_KEYS["2026"], 0)
+    inputs.update({"2026": 1e40, "2026-01": 1e40})
+
+    response = _calculate_income(client, inputs)
+
+    assert response.status_code == 400
+    assert response.get_json()["message"] == (
+        "Monthly amount for `snap_earned_income` in 2026-01 "
+        "is outside the supported numeric range."
+    )
 
 
 @pytest.mark.parametrize(
