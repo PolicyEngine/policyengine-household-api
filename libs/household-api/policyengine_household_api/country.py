@@ -13,7 +13,9 @@ from policyengine_core.parameters import (
 )
 from policyengine_core.parameters import get_parameter
 from policyengine_core.model_api import Enum
-from policyengine_core.periods import instant, period as parse_period
+from policyengine_core.periods import ETERNITY, MONTH, YEAR, instant
+from policyengine_core.periods import period as parse_period
+from policyengine_core.variables import QuantityType
 import copy
 import math
 from dataclasses import dataclass
@@ -123,8 +125,19 @@ def _walk_variable_slots(household: dict, system):
 # ---------------------------------------------------------------------------
 
 
+def _can_calculate_period(period, variable) -> bool:
+    definition = variable.definition_period
+    if definition == ETERNITY:
+        return True
+    if definition == MONTH and period.unit == YEAR:
+        return True
+    if definition == YEAR and period.unit == MONTH:
+        return period.size == 1 or variable.quantity_type == QuantityType.STOCK
+    return period.unit == definition and period.size == 1
+
+
 def validate_period_keys(household: dict, system) -> None:
-    """Reject any period key that doesn't parse as a year or month.
+    """Reject unparseable keys and incompatible output periods.
 
     policyengine-core's ``period()`` raises on malformed strings; without
     this check the engine would silently ignore the slot and the partner
@@ -133,14 +146,24 @@ def validate_period_keys(household: dict, system) -> None:
     period-key strings today, so this is the single defensive checkpoint.
     """
     for slot in _walk_variable_slots(household, system):
-        for period_key in slot.period_map:
-            if _parsed_period(period_key) is None:
+        for period_key, value in slot.period_map.items():
+            parsed = _parsed_period(period_key)
+            if parsed is None:
                 raise ValueError(
                     f"Invalid period key `{period_key}` for "
                     f"`{slot.variable_name}` on "
                     f"`{slot.entity_plural}/{slot.entity_id}`. "
                     f'Expected a year (e.g. "2026") or a month '
                     f'(e.g. "2026-01").'
+                )
+            if value is None and not _can_calculate_period(
+                parsed, slot.variable
+            ):
+                raise ValueError(
+                    f"Period `{period_key}` is incompatible with "
+                    f"`{slot.variable_name}` on "
+                    f"`{slot.entity_plural}/{slot.entity_id}` "
+                    f"(defined per {slot.variable.definition_period})."
                 )
 
 

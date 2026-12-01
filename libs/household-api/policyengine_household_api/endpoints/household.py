@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 from flask import Response, request
 from policyengine_observability import record_error
 from policyengine_observability import segment
@@ -62,6 +63,23 @@ def _validate_household_payload(country_id: str, household_json: dict) -> None:
         schema_cls.model_validate(household_for_schema)
     except ValidationError as e:
         raise ValueError(f"Invalid household payload: {e}")
+
+
+def _validate_finite_numbers(value, path: list[str | int]) -> None:
+    if isinstance(value, dict):
+        children = value.items()
+    elif isinstance(value, list):
+        children = enumerate(value)
+    else:
+        if isinstance(value, float) and not math.isfinite(value):
+            location = ".".join(str(key) for key in path)
+            raise ValueError(f"`{location}` must be a finite number.")
+        return
+
+    for key, child in children:
+        path.append(key)
+        _validate_finite_numbers(child, path)
+        path.pop()
 
 
 def _validate_axes(household_json: dict) -> None:
@@ -151,6 +169,7 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
     try:
         with segment(SegmentName.PAYLOAD_VALIDATION):
             _validate_household_payload(country_id, household_json)
+            _validate_finite_numbers(household_json, ["household"])
             _validate_axes(household_json)
     except ValueError as e:
         record_error(e, handled=True, status_code=400, include_stack=False)
@@ -226,6 +245,7 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
     try:
         with segment(SegmentName.PAYLOAD_VALIDATION):
             validate_policy_periods(policy_json)
+            _validate_finite_numbers(policy_json, ["policy"])
     except ValueError as e:
         record_error(e, handled=True, status_code=400, include_stack=False)
         return _json_response(

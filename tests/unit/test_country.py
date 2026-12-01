@@ -382,10 +382,19 @@ def test_calculate_serializes_nonfinite_results(client, with_axes):
     )
 
 
-def test_calculate_axes_preserve_string_results(client):
+def test_calculate_axes_preserve_string_results(
+    client, us_country, monkeypatch
+):
+    monkeypatch.setattr(
+        us_country.country_package.Simulation,
+        "calculate",
+        lambda *_: np.array(["p-low", "q-low", "p-high", "q-high"]),
+    )
+    variable = "social_security_retirement_worker_id"
     household = {
         "people": {
-            "p": {"social_security_retirement_worker_id": {"2024": None}}
+            "p": {variable: {"2024": None}},
+            "q": {variable: {"2024": None}},
         },
         "axes": [
             [
@@ -403,13 +412,17 @@ def test_calculate_axes_preserve_string_results(client):
     response = client.post("/us/calculate", json={"household": household})
 
     assert response.status_code == 200
-    person = response.json["result"]["people"]["p"]
-    assert person["social_security_retirement_worker_id"]["2024"] == ["", ""]
+    people = response.json["result"]["people"]
+    assert people["p"][variable]["2024"] == ["p-low", "p-high"]
+    assert people["q"][variable]["2024"] == ["q-low", "q-high"]
 
 
 @pytest.mark.parametrize("with_axes", [False, True])
-def test_calculate_reports_result_errors(client, with_axes):
-    household = {"people": {"p": {"age": {"2024-01-01": None}}}}
+@pytest.mark.parametrize("period", ["2024-01-01", "year:2024:2"])
+def test_calculate_rejects_incompatible_output_period(
+    client, with_axes, period
+):
+    household = {"people": {"p": {"age": {period: None}}}}
     if with_axes:
         household["axes"] = [
             [
@@ -425,18 +438,94 @@ def test_calculate_reports_result_errors(client, with_axes):
 
     response = client.post("/us/calculate", json={"household": household})
 
-    assert response.status_code == 500
+    assert response.status_code == 400
     assert response.json["status"] == "error"
-    assert "must be computed for a whole year" in response.json["message"]
+    assert f"`{period}` is incompatible with `age`" in response.json["message"]
 
 
-def test_calculate_does_not_echo_bare_infinity(client):
+def test_calculate_allows_monthly_output_for_annual_variable(client):
     response = client.post(
         "/us/calculate",
-        data='{"household":{"people":{"p":{"employment_income":{"2024":1e400}}}}}',
-        content_type="application/json",
+        json={"household": {"people": {"p": {"age": {"2024-01": None}}}}},
+    )
+
+    assert response.status_code == 200
+    assert response.json["result"]["people"]["p"]["age"]["2024-01"] == (
+        pytest.approx(40 / 12)
+    )
+
+
+def test_calculate_reports_unexpected_result_errors(
+    client, us_country, monkeypatch
+):
+    def raise_calculation_error(*args):
+        raise ValueError("Unexpected calculation failure")
+
+    monkeypatch.setattr(
+        us_country.country_package.Simulation,
+        "calculate",
+        raise_calculation_error,
+    )
+    response = client.post(
+        "/us/calculate",
+        json={"household": {"people": {"p": {"age": {"2024": None}}}}},
     )
 
     assert response.status_code == 500
     assert response.json["status"] == "error"
+    assert "Unexpected calculation failure" in response.json["message"]
+
+
+@pytest.mark.parametrize("value", ["1e400", "-1e400", "NaN"])
+def test_calculate_rejects_nonfinite_inputs(client, value):
+    response = client.post(
+        "/us/calculate",
+        data=(
+            '{"household":{"people":{"p":{"employment_income":{"2024":'
+            + value
+            + "}}}}}"
+        ),
+        content_type="application/json",
+    )
+
+    assert response.status_code == 400
+    assert response.json == {
+        "status": "error",
+        "message": (
+            "`household.people.p.employment_income.2024` "
+            "must be a finite number."
+        ),
+    }
     json.dumps(response.json, allow_nan=False)
+
+
+def test_calculate_rejects_nonfinite_axis_count(client):
+    response = client.post(
+        "/us/calculate",
+        json={
+            "household": {
+                "people": {"p": {"age": {"2024": None}}},
+                "axes": [[{"name": "age", "count": float("inf")}]],
+            },
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.json["status"] == "error"
+    assert "`household.axes.0.0.count`" in response.json["message"]
+
+
+def test_calculate_rejects_nonfinite_policy_value(client):
+    parameter_name, changes = next(iter(us_standard_deduction_reform.items()))
+    period = next(iter(changes))
+    response = client.post(
+        "/us/calculate",
+        json={
+            "household": {"people": {"p": {"age": {"2024": None}}}},
+            "policy": {parameter_name: {period: float("inf")}},
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.json["status"] == "error"
+    assert f"`policy.{parameter_name}.{period}`" in response.json["message"]
