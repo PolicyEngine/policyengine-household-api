@@ -453,6 +453,78 @@ def test_calculate_axes_account_for_implicitly_added_group(client):
 
 
 @pytest.mark.parametrize("with_axes", [False, True])
+def test_calculate_serializes_dates_and_accepts_flat_axis(client, with_axes):
+    variable = "ri_pregnancy_end_date"
+    household = {
+        "people": {"p": {variable: {"2024": None}, "age": {"2024": None}}}
+    }
+    if with_axes:
+        household["axes"] = [
+            {"name": "age", "period": "2024", "count": 2, "min": 30, "max": 31}
+        ]
+
+    response = client.post("/us/calculate", json={"household": household})
+
+    assert response.status_code == 200
+    result = response.json["result"]
+    person = result["people"]["p"]
+    if with_axes:
+        assert result["axes"] == household["axes"]
+        assert person["age"]["2024"] == [30.0, 31.0]
+        assert person[variable]["2024"] == ["1970-01-01", "1970-01-01"]
+    else:
+        assert person[variable]["2024"] == "1970-01-01"
+
+
+def test_calculate_limits_total_axis_points(client, us_country, monkeypatch):
+    monkeypatch.setattr(
+        us_country,
+        "_build_simulation",
+        lambda *_: pytest.fail(
+            "Axis size should be checked before simulation"
+        ),
+    )
+    household = {
+        "people": {"p": {"age": {"2024": None}}},
+        "axes": [
+            [
+                {
+                    "name": "age",
+                    "period": "2024",
+                    "count": 100,
+                    "min": 30,
+                    "max": 31,
+                }
+            ],
+            [
+                {
+                    "name": "age",
+                    "period": "2024",
+                    "count": 100,
+                    "min": 30,
+                    "max": 31,
+                }
+            ],
+            [
+                {
+                    "name": "age",
+                    "period": "2024",
+                    "count": 2,
+                    "min": 30,
+                    "max": 31,
+                }
+            ],
+        ],
+    }
+
+    response = client.post("/us/calculate", json={"household": household})
+
+    assert response.status_code == 400
+    assert response.json["status"] == "error"
+    assert "at most 10000 scan points" in response.json["message"]
+
+
+@pytest.mark.parametrize("with_axes", [False, True])
 @pytest.mark.parametrize("period", ["2024-01-01", "year:2024:2"])
 def test_calculate_rejects_incompatible_output_period(
     client, with_axes, period
@@ -545,7 +617,16 @@ def test_calculate_reports_unexpected_result_errors(
 
 
 @pytest.mark.parametrize(
-    "value", ["1e400", "-1e400", "NaN", '"Infinity"', '"1e400"']
+    "value",
+    [
+        "1e400",
+        "-1e400",
+        "NaN",
+        '"Infinity"',
+        '"1e400"',
+        '"1e400 + 0"',
+        '"sqrt(-1)"',
+    ],
 )
 def test_calculate_rejects_nonfinite_inputs(client, value):
     response = client.post(

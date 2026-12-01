@@ -35,6 +35,7 @@ from policyengine_household_api.utils.validate_country import validate_country
 # be used to DoS the compute pool. Keep these conservative.
 MAX_AXES_ENTRIES = 10
 MAX_AXES_COUNT = 100
+MAX_AXES_POINTS = MAX_AXES_COUNT**2
 
 
 # Per-country household schemas used to validate inbound /calculate
@@ -99,10 +100,19 @@ def _validate_axes(household_json: dict) -> None:
             f"got {len(axes)}"
         )
 
+    scan_points = 1
     for i, entry in enumerate(axes):
-        for axis in _axes_entry_specs(entry, i):
+        for j, axis in enumerate(_axes_entry_specs(entry, i)):
             _validate_axis_name(axis, i)
-            _validate_axis_count(axis, i)
+            count = _validate_axis_count(axis, i)
+            # Core takes the first parallel axis's count for each dimension.
+            if j == 0 and count is not None:
+                scan_points *= count
+    if scan_points > MAX_AXES_POINTS:
+        raise ValueError(
+            f"'axes' may generate at most {MAX_AXES_POINTS} scan points; "
+            f"got {scan_points}"
+        )
 
 
 def _axes_entry_specs(entry, index: int) -> list[dict]:
@@ -117,10 +127,10 @@ def _axes_entry_specs(entry, index: int) -> list[dict]:
     return axes
 
 
-def _validate_axis_count(axis: dict, index: int) -> None:
+def _validate_axis_count(axis: dict, index: int) -> int | None:
     count = axis.get("count")
     if count is None:
-        return
+        return None
 
     count_int = _parse_axis_count(count, index)
     if count_int < 1 or count_int > MAX_AXES_COUNT:
@@ -128,6 +138,7 @@ def _validate_axis_count(axis: dict, index: int) -> None:
             f"'axes[{index}].count' must be between 1 and "
             f"{MAX_AXES_COUNT}; got {count_int}"
         )
+    return count_int
 
 
 def _validate_axis_name(axis: dict, index: int) -> None:

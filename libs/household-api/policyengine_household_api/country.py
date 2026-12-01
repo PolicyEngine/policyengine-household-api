@@ -15,10 +15,12 @@ from policyengine_core.parameters import get_parameter
 from policyengine_core.model_api import Enum
 from policyengine_core.periods import ETERNITY, MONTH, YEAR, instant
 from policyengine_core.periods import period as parse_period
+from policyengine_core.tools import eval_expression
 from policyengine_core.variables import QuantityType
 import copy
 import math
 from dataclasses import dataclass
+from datetime import date
 
 
 # ---------------------------------------------------------------------------
@@ -121,7 +123,7 @@ def _walk_variable_slots(household: dict, system):
 
 
 def validate_numeric_input_strings(household: dict, system) -> None:
-    """Reject non-finite literals in inputs that the model treats as numeric."""
+    """Reject non-finite input before the model casts to its storage dtype."""
     for slot in _walk_variable_slots(household, system):
         if slot.variable.value_type not in (int, float):
             continue
@@ -131,7 +133,11 @@ def validate_numeric_input_strings(household: dict, system) -> None:
             try:
                 number = float(value)
             except ValueError:
-                continue
+                # Core also accepts numeric expressions in string inputs.
+                try:
+                    number = float(eval_expression(value))
+                except (SyntaxError, TypeError, ValueError, ArithmeticError):
+                    continue
             if not math.isfinite(number):
                 location = (
                     f"household.{slot.entity_plural}.{slot.entity_id}."
@@ -1006,12 +1012,14 @@ class PolicyEngineCountry:
             result = result.decode_to_str()
         elif variable.value_type is str:
             result = result.astype(str)
-        else:
+        elif variable.value_type is not date:
             result = result.astype(float)
 
         values = result.reshape((-1, count_entities)).T[entity_index].tolist()
         if variable.value_type in (Enum, str):
             return values
+        if variable.value_type is date:
+            return [_json_result_date(value) for value in values]
         return [_json_result_float(value) for value in values]
 
     def _axes_result_values_uk(
@@ -1056,6 +1064,13 @@ class PolicyEngineCountry:
         normalized_household = _normalize_period_keys(
             household, self.tax_benefit_system
         )
+        axes = normalized_household.get("axes")
+        if axes:
+            # The wire format also allows one axis object per dimension.
+            axes = [
+                entry if isinstance(entry, list) else [entry] for entry in axes
+            ]
+            normalized_household["axes"] = axes
 
         system, simulation = self._build_simulation(
             normalized_household, reform
@@ -1068,7 +1083,7 @@ class PolicyEngineCountry:
 
         requested_computations = get_requested_computations(household)
         scan_points = (
-            math.prod(axis[0]["count"] for axis in household["axes"])
+            math.prod(dimension[0]["count"] for dimension in axes)
             if simulation.has_axes
             else 1
         )
@@ -1123,6 +1138,8 @@ class PolicyEngineCountry:
                     entity_result = str(result[entity_index])
                 else:
                     entity_result = result.tolist()[entity_index]
+                    if variable.value_type is date:
+                        entity_result = _json_result_date(entity_result)
 
             entities[entity_id][variable_name][period] = entity_result
 
@@ -1135,6 +1152,10 @@ def _json_result_float(value: float) -> float | str | None:
     if math.isinf(value):
         return "Infinity" if value > 0 else "-Infinity"
     return value
+
+
+def _json_result_date(value: date | None) -> str | None:
+    return value.isoformat() if value is not None else None
 
 
 def get_requested_computations(household: dict):
