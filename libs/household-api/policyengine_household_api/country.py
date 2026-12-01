@@ -1068,7 +1068,11 @@ class PolicyEngineCountry:
         if axes:
             # The wire format also allows one axis object per dimension.
             axes = [
-                entry if isinstance(entry, list) else [entry] for entry in axes
+                [
+                    dict(axis, count=int(axis["count"]))
+                    for axis in (entry if isinstance(entry, list) else [entry])
+                ]
+                for entry in axes
             ]
             normalized_household["axes"] = axes
 

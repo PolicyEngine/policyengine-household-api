@@ -102,12 +102,17 @@ def _validate_axes(household_json: dict) -> None:
 
     scan_points = 1
     for i, entry in enumerate(axes):
-        for j, axis in enumerate(_axes_entry_specs(entry, i)):
+        counts = []
+        for axis in _axes_entry_specs(entry, i):
             _validate_axis_name(axis, i)
-            count = _validate_axis_count(axis, i)
-            # Core takes the first parallel axis's count for each dimension.
-            if j == 0 and count is not None:
-                scan_points *= count
+            counts.append(_validate_axis_count(axis, i))
+        if not counts:
+            raise ValueError(f"'axes[{i}]' must contain at least one axis")
+        if len(set(counts)) != 1:
+            raise ValueError(
+                f"Parallel axes in 'axes[{i}]' must have the same count"
+            )
+        scan_points *= counts[0]
     if scan_points > MAX_AXES_POINTS:
         raise ValueError(
             f"'axes' may generate at most {MAX_AXES_POINTS} scan points; "
@@ -127,10 +132,10 @@ def _axes_entry_specs(entry, index: int) -> list[dict]:
     return axes
 
 
-def _validate_axis_count(axis: dict, index: int) -> int | None:
+def _validate_axis_count(axis: dict, index: int) -> int:
     count = axis.get("count")
     if count is None:
-        return None
+        raise ValueError(f"'axes[{index}].count' is required")
 
     count_int = _parse_axis_count(count, index)
     if count_int < 1 or count_int > MAX_AXES_COUNT:
@@ -149,9 +154,16 @@ def _validate_axis_name(axis: dict, index: int) -> None:
 
 def _parse_axis_count(count, index: int) -> int:
     try:
-        return int(count)
-    except (TypeError, ValueError):
+        count_int = int(count)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(
+            f"'axes[{index}].count' must be an integer"
+        ) from error
+    if isinstance(count, bool) or (
+        isinstance(count, float) and count != count_int
+    ):
         raise ValueError(f"'axes[{index}].count' must be an integer")
+    return count_int
 
 
 @validate_country

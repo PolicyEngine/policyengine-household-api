@@ -482,6 +482,41 @@ class TestAxesValidation:
                 {"axes": [{"name": "employment_income", "count": -1}]},
                 "'axes[0].count' must be between 1 and 100",
             ),
+            (
+                {"axes": [{"name": "employment_income"}]},
+                "'axes[0].count' is required",
+            ),
+            (
+                {"axes": [{"name": "employment_income", "count": 2.5}]},
+                "'axes[0].count' must be an integer",
+            ),
+            (
+                {"axes": [{"name": "employment_income", "count": True}]},
+                "'axes[0].count' must be an integer",
+            ),
+            ({"axes": [[]]}, "'axes[0]' must contain at least one axis"),
+            (
+                {
+                    "axes": [
+                        [
+                            {"name": "employment_income", "count": 2},
+                            {"name": "age"},
+                        ]
+                    ]
+                },
+                "'axes[0].count' is required",
+            ),
+            (
+                {
+                    "axes": [
+                        [
+                            {"name": "employment_income", "count": 2},
+                            {"name": "age", "count": 4},
+                        ]
+                    ]
+                },
+                "Parallel axes in 'axes[0]' must have the same count",
+            ),
         ],
     )
     def test__given_invalid_axes__raises_value_error(self, household, message):
@@ -495,13 +530,12 @@ class TestAxesValidation:
         [
             {},
             {"axes": []},
-            {"axes": [{"name": "employment_income"}]},
             {"axes": [{"name": "employment_income", "count": "2"}]},
             {
                 "axes": [
                     [
                         {"name": "employment_income", "count": 2},
-                        {"name": "age"},
+                        {"name": "age", "count": 2.0},
                     ]
                 ]
             },

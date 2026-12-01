@@ -452,15 +452,21 @@ def test_calculate_axes_account_for_implicitly_added_group(client):
     assert tax_unit["adjusted_gross_income"]["2024"] == [100.0, 200.0]
 
 
-@pytest.mark.parametrize("with_axes", [False, True])
-def test_calculate_serializes_dates_and_accepts_flat_axis(client, with_axes):
+@pytest.mark.parametrize("count", [None, 2, 2.0, "2"])
+def test_calculate_serializes_dates_and_accepts_flat_axis(client, count):
     variable = "ri_pregnancy_end_date"
     household = {
         "people": {"p": {variable: {"2024": None}, "age": {"2024": None}}}
     }
-    if with_axes:
+    if count is not None:
         household["axes"] = [
-            {"name": "age", "period": "2024", "count": 2, "min": 30, "max": 31}
+            {
+                "name": "age",
+                "period": "2024",
+                "count": count,
+                "min": 30,
+                "max": 31,
+            }
         ]
 
     response = client.post("/us/calculate", json={"household": household})
@@ -468,8 +474,9 @@ def test_calculate_serializes_dates_and_accepts_flat_axis(client, with_axes):
     assert response.status_code == 200
     result = response.json["result"]
     person = result["people"]["p"]
-    if with_axes:
+    if count is not None:
         assert result["axes"] == household["axes"]
+        assert type(result["axes"][0]["count"]) is type(count)
         assert person["age"]["2024"] == [30.0, 31.0]
         assert person[variable]["2024"] == ["1970-01-01", "1970-01-01"]
     else:
@@ -522,6 +529,25 @@ def test_calculate_limits_total_axis_points(client, us_country, monkeypatch):
     assert response.status_code == 400
     assert response.json["status"] == "error"
     assert "at most 10000 scan points" in response.json["message"]
+
+
+def test_calculate_rejects_conflicting_parallel_counts(client):
+    axis = {"name": "age", "period": "2024", "count": 2, "min": 30, "max": 31}
+    response = client.post(
+        "/us/calculate",
+        json={
+            "household": {
+                "people": {"p": {"age": {"2024": None}}},
+                "axes": [[axis, dict(axis, count=4)]],
+            },
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.json == {
+        "status": "error",
+        "message": "Parallel axes in 'axes[0]' must have the same count",
+    }
 
 
 @pytest.mark.parametrize("with_axes", [False, True])
