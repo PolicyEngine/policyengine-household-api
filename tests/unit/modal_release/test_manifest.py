@@ -157,16 +157,27 @@ def _assert_transition_properties(manifest, config, new_app):
         if before[channel] is not None:
             assert before[channel] in remaining
 
-    if config.promote_existing_frontier:
-        assert updated["current"] == before["frontier"]
-    if not config.deploys_new_app:
+    target = config.new_app_target
+    if target == NewAppTarget.FRONTIER:
+        retained_channel = (
+            "frontier" if config.promote_existing_frontier else "current"
+        )
+        expected_channels = (before[retained_channel], new_app_before)
+    elif target == NewAppTarget.CURRENT:
+        expected_channels = (new_app_before, None)
+    elif target == NewAppTarget.BOTH:
+        expected_channels = (new_app_before, new_app_before)
+    else:
         assert updated == before
+        return
+
+    assert (updated["current"], updated["frontier"]) == expected_channels
 
 
 @pytest.mark.parametrize("target", list(CleanupTarget))
 @pytest.mark.parametrize("use_previous", (False, True))
 @given(manifest=MANIFESTS, previous=MANIFESTS)
-def test_cleanup_never_selects_an_active_name(
+def test_cleanup_selects_only_eligible_names(
     target, use_previous, manifest, previous
 ):
     active = {
@@ -175,18 +186,36 @@ def test_cleanup_never_selects_an_active_name(
         if manifest[channel] is not None
     }
     previous_manifest = previous if use_previous else None
-    try:
-        names = cleanup_app_names_for_target(
-            manifest, target, previous_manifest=previous_manifest
+    expected_names = []
+    if target == CleanupTarget.RETIRED:
+        expected_names = list(
+            dict.fromkeys(
+                app["app_name"]
+                for app in manifest["retired"]
+                if app["app_name"] not in active
+            )
         )
-    except ValueError as error:
-        assert target in {CleanupTarget.CURRENT, CleanupTarget.FRONTIER}
+    elif target in {CleanupTarget.CURRENT, CleanupTarget.FRONTIER}:
         source = previous if use_previous else manifest
         candidate = source[target.value]
-        assert candidate is not None and candidate["app_name"] in active
-        assert "Refusing to clean up active" in str(error)
-    else:
-        assert active.isdisjoint(names)
+        if candidate is not None:
+            app_name = candidate["app_name"]
+            if app_name in active:
+                with pytest.raises(
+                    ValueError, match="Refusing to clean up active"
+                ):
+                    cleanup_app_names_for_target(
+                        manifest, target, previous_manifest=previous_manifest
+                    )
+                return
+            expected_names = [app_name]
+
+    assert (
+        cleanup_app_names_for_target(
+            manifest, target, previous_manifest=previous_manifest
+        )
+        == expected_names
+    )
 
 
 @given(manifest=MANIFESTS, names=st.sets(APP_NAMES | st.just("absent")))
