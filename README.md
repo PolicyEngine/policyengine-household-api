@@ -125,11 +125,12 @@ Pick one cadence per request and use it everywhere:
 
 If you only think in yearly amounts, use year keys for everything — including
 monthly variables. For numeric monthly variables, numbers and quoted numeric
-inputs such as `"1200"` supply the annual total. Quoted values use the
-engine's numeric coercion. The API distributes the total as `V/12` across the
-12 months before the engine runs. Boolean, string, and enum variables
-broadcast the annual value across months. For an annual output, the engine
-sums monthly flows and selects December's value for monthly stocks.
+inputs such as `"1200"` supply the annual total. The budget uses the same
+precision for quoted numeric literals and JSON numbers. The API distributes
+the total as `V/12` across the 12 months before the engine runs. Boolean,
+string, and enum variables broadcast the annual value across months. For an
+annual output, the engine sums monthly flows and selects December's value
+for monthly stocks.
 
 If you need per-month variation, key both the input and the output to the
 same month.
@@ -164,9 +165,9 @@ the decimal representations of the numbers so that values such as `0.1` and
 strings and booleans that the engine can coerce to numbers. With 0 to 11
 explicit months, the API distributes the remainder across the unset months as
 floating-point values, even when it is negative. If a monthly share exceeds
-the float range, the API returns a 400. An output-request `null` does not
-count as an input. In `{"2026": 1200, "2026-06": null}`, the year supplies
-June's value and the result includes that value at `"2026-06"`.
+the numeric range of the variable, the API returns a 400. An output-request
+`null` does not count as an input. In `{"2026": 1200, "2026-06": null}`, the
+year supplies June's value and the result includes that value at `"2026-06"`.
 
 ### What goes wrong when you mix shapes
 

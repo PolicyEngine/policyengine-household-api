@@ -256,15 +256,56 @@ def test_input_alias_supplies_canonical_output(client, inputs, expected):
     assert result["snap_earned_income"] == expected
 
 
-def test_unrepresentable_monthly_share_returns_400(client):
-    inputs = dict.fromkeys(_MONTH_KEYS["2026"][:-1], -1e308)
-    inputs["2026"] = 1e308
+@pytest.mark.parametrize(
+    "annual,january",
+    [
+        (262144.01, 262144.01),
+        ("262144.01", 262144.01),
+        (262144.01, "262144.01"),
+    ],
+)
+def test_quoted_decimal_matches_numeric_full_year_budget(
+    client, annual, january
+):
+    inputs = dict.fromkeys(_MONTH_KEYS["2026"], 0)
+    inputs.update({"2026": annual, "2026-01": january})
+
+    response = _calculate_income(client, inputs)
+
+    assert response.status_code == 200
+    result = response.get_json()["result"]["spm_units"]["spm_unit_1"]
+    assert result["snap_earned_income"] == inputs
+
+
+@pytest.mark.parametrize(
+    "annual", [1e308, 3e38], ids=["python-float", "model-float"]
+)
+def test_unrepresentable_monthly_share_returns_400(client, annual):
+    inputs = dict.fromkeys(_MONTH_KEYS["2026"][:-1], -annual)
+    inputs.update({"2026": annual, "2026-12": None})
 
     response = _calculate_income(client, inputs)
 
     assert response.status_code == 400
     assert response.get_json()["message"] == (
-        "Monthly remainder for `snap_earned_income` in 2026 exceeds the float range."
+        "Monthly remainder for `snap_earned_income` in 2026 "
+        "is outside the supported numeric range."
+    )
+
+
+def test_unrepresentable_monthly_integer_share_returns_400(client):
+    household = {
+        "people": {
+            "person_1": {"current_pregnancy_month": {"2026": 12 * 2**31}}
+        }
+    }
+
+    response = client.post("/us/calculate", json={"household": household})
+
+    assert response.status_code == 400
+    assert response.get_json()["message"] == (
+        "Monthly remainder for `current_pregnancy_month` in 2026 "
+        "is outside the supported numeric range."
     )
 
 

@@ -17,6 +17,8 @@ from policyengine_core.periods import instant, period as parse_period
 import copy
 import dpath
 import math
+import numpy as np
+import re
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -323,9 +325,9 @@ def _is_numeric_value_type(variable) -> bool:
 def validate_period_budgets(household: dict, system) -> None:
     """Validate annual totals and the amount to assign to each unset month.
 
-    Quoted annual amounts on numeric variables use the engine's numeric
-    coercion. With 12 explicit months, compare decimal amounts. Otherwise,
-    check that each unset month's share can be represented as a float.
+    Quoted numeric literals use the same budget precision as JSON numbers.
+    With 12 explicit months, compare decimal amounts. Otherwise, check
+    that the variable can store each unset month's share.
     """
     for slot in _walk_variable_slots(household, system):
         if slot.variable.definition_period != "month":
@@ -349,7 +351,7 @@ def _check_year_budget(slot: _VariableSlot) -> None:
         )
         if len(explicit_months) < 12:
             _monthly_budget_share(
-                annual_value, explicit_months, slot.variable_name, period_key
+                annual_value, explicit_months, slot.variable, period_key
             )
             continue
         explicit_sum = sum(explicit_months)
@@ -420,8 +422,16 @@ def _expand_year_keys_in_place(period_map: dict, variable) -> None:
             _broadcast_year_value(period_map, period_key, value)
 
 
+_JSON_NUMBER = re.compile(
+    r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+)
+
+
 def _numeric_budget_value(value, variable) -> Fraction:
-    if isinstance(value, (str, bool)):
+    if isinstance(value, str) and _JSON_NUMBER.fullmatch(value.strip()):
+        # Match JSON numbers before the engine narrows them to its dtype.
+        value = json.loads(value.strip())
+    elif isinstance(value, (str, bool)):
         value = variable.check_set_value(value)
     return Fraction(str(value))
 
@@ -440,7 +450,7 @@ def _annual_budget_value(value, variable, year: str) -> Fraction | None:
 def _explicit_month_values(
     period_map: dict, year: str, variable
 ) -> list[Fraction]:
-    """Read numeric overrides using the engine's coercion for strings and bools."""
+    """Read numeric overrides, including quoted numbers and coercible values."""
     values = []
     for month in range(1, 13):
         value = period_map.get(f"{year}-{month:02d}")
@@ -457,16 +467,20 @@ def _explicit_month_values(
 def _monthly_budget_share(
     annual_value: Fraction,
     explicit_months: list[Fraction],
-    variable_name: str,
+    variable,
     year: str,
 ) -> float:
     remainder = annual_value - sum(explicit_months)
     try:
-        return float(remainder / (12 - len(explicit_months)))
-    except OverflowError as error:
+        share = float(remainder / (12 - len(explicit_months)))
+        with np.errstate(over="raise", invalid="raise"):
+            variable.check_set_value(share)
+    except (ArithmeticError, ValueError) as error:
         raise ValueError(
-            f"Monthly remainder for `{variable_name}` in {year} exceeds the float range."
+            f"Monthly remainder for `{variable.name}` in {year} "
+            "is outside the supported numeric range."
         ) from error
+    return share
 
 
 def _distribute_numeric_year_value(
@@ -479,7 +493,7 @@ def _distribute_numeric_year_value(
     if len(explicit_months) == 12:
         return
     per_unset = _monthly_budget_share(
-        annual_value, explicit_months, variable.name, year
+        annual_value, explicit_months, variable, year
     )
     for month in range(1, 13):
         month_key = f"{year}-{month:02d}"
