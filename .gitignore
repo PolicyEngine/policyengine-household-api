@@ -1,6 +1,7 @@
 **/__pycache__
 *.egg-info
 .pytest_cache
+.hypothesis/
 .mypy_cache
 .vscode
 **/*.db
