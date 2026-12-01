@@ -136,42 +136,42 @@ def _assert_transition_properties(manifest, config, new_app):
         assert new_app == new_app_before
 
     assert validate_manifest(updated) == updated
-    retired = updated["retired"]
-    assert retired[: len(before["retired"])] == before["retired"]
-    newly_retired = retired[len(before["retired"]) :]
-    for app in newly_retired:
-        assert app["retired_at"] == timestamp
-        assert app["retirement_reason"]
-
-    # Compare full references, even when two deployments share a name.
-    remaining = [updated["current"], updated["frontier"]]
-    remaining.extend(
-        {
-            key: value
-            for key, value in app.items()
-            if key not in {"retired_at", "retirement_reason"}
-        }
-        for app in newly_retired
-    )
-    for channel in ("current", "frontier"):
-        if before[channel] is not None:
-            assert before[channel] in remaining
 
     target = config.new_app_target
     if target == NewAppTarget.FRONTIER:
-        retained_channel = (
-            "frontier" if config.promote_existing_frontier else "current"
-        )
-        expected_channels = (before[retained_channel], new_app_before)
+        if config.promote_existing_frontier:
+            expected_channels = (before["frontier"], new_app_before)
+            retirement_reasons = {"current": "replaced-current"}
+        else:
+            expected_channels = (before["current"], new_app_before)
+            retirement_reasons = {"frontier": "replaced-frontier"}
     elif target == NewAppTarget.CURRENT:
         expected_channels = (new_app_before, None)
+        retirement_reasons = {
+            "current": "replaced-current",
+            "frontier": "frontier-cleared",
+        }
     elif target == NewAppTarget.BOTH:
         expected_channels = (new_app_before, new_app_before)
+        retirement_reasons = {
+            "current": "replaced-current",
+            "frontier": "replaced-frontier",
+        }
     else:
         assert updated == before
         return
 
     assert (updated["current"], updated["frontier"]) == expected_channels
+    expected_retirements = [
+        {
+            **before[channel],
+            "retired_at": timestamp,
+            "retirement_reason": reason,
+        }
+        for channel, reason in retirement_reasons.items()
+        if before[channel] is not None
+    ]
+    assert updated["retired"] == before["retired"] + expected_retirements
 
 
 @pytest.mark.parametrize("target", list(CleanupTarget))
