@@ -1,3 +1,9 @@
+from copy import deepcopy
+from datetime import datetime, timezone
+from itertools import product
+from string import ascii_letters, digits
+
+from hypothesis import given, strategies as st
 import pytest
 
 from policyengine_household_common.analytics_migration import (
@@ -24,6 +30,7 @@ from policyengine_household_common import (
 from policyengine_household_common.release_config import (
     CleanupTarget,
     ModalReleaseConfig,
+    ModalReleaseConfigError,
     NewAppTarget,
 )
 
@@ -34,6 +41,300 @@ def _app(name, *, uk="2.31.0", us="1.691.1"):
         "package_versions": {"uk": uk, "us": us},
         "deployed_at": "2026-01-01T00:00:00+00:00",
     }
+
+
+APP_NAMES = st.sampled_from(("app-a", "app-b", "app-c"))
+VERSIONS = st.text(
+    alphabet=ascii_letters + digits + "._-+!", min_size=1, max_size=24
+)
+PACKAGE_VERSIONS = st.fixed_dictionaries({"uk": VERSIONS, "us": VERSIONS})
+TIMESTAMPS = st.datetimes(timezones=st.just(timezone.utc)).map(
+    datetime.isoformat
+)
+APP_FIELDS = {
+    "app_name": APP_NAMES,
+    "package_versions": PACKAGE_VERSIONS,
+    "deployed_at": TIMESTAMPS,
+}
+REVISION = st.none() | st.text(alphabet=digits + "_", max_size=16)
+ANALYTICS_FIELDS = {
+    "analytics_migration_minimum_revision": REVISION,
+    "analytics_database_revision": REVISION,
+}
+APP_REFERENCES = st.fixed_dictionaries(APP_FIELDS, optional=ANALYTICS_FIELDS)
+RETIRED_REFERENCES = st.builds(
+    dict,
+    APP_REFERENCES,
+    retired_at=TIMESTAMPS,
+    retirement_reason=st.sampled_from(
+        ("replaced-current", "replaced-frontier", "frontier-cleared")
+    ),
+)
+MANIFESTS = st.fixed_dictionaries(
+    {
+        "schema_version": st.just(MANIFEST_SCHEMA_VERSION),
+        "current": st.none() | APP_REFERENCES,
+        "frontier": st.none() | APP_REFERENCES,
+        "retired": st.lists(RETIRED_REFERENCES, max_size=4),
+    }
+)
+
+
+def _release_configs(allow_active_cleanup):
+    valid = []
+    for fields in product(NewAppTarget, (False, True), CleanupTarget):
+        config = ModalReleaseConfig(*fields)
+        try:
+            config.validate(allow_active_cleanup=allow_active_cleanup)
+        except ModalReleaseConfigError:
+            continue
+        valid.append(config)
+    return st.permutations(valid)
+
+
+@given(manifest=st.none() | MANIFESTS)
+def test_validation_is_idempotent_and_preserves_input(manifest):
+    before = deepcopy(manifest)
+
+    validated = validate_manifest(manifest)
+
+    assert manifest == before
+    assert validate_manifest(validated) == validated
+    if manifest is not None:
+        assert validated == before
+
+
+@pytest.mark.parametrize(
+    "configs",
+    (_release_configs(False), _release_configs(True)),
+    ids=("pr-configs", "active-cleanup-allowed"),
+)
+@given(manifest=MANIFESTS, new_app=APP_REFERENCES, data=st.data())
+def test_release_transition_properties(configs, manifest, new_app, data):
+    # Generate the order while exercising every valid config per manifest.
+    for config in data.draw(configs, label="release configs"):
+        _assert_transition_properties(manifest, config, new_app)
+
+
+def _assert_transition_properties(manifest, config, new_app):
+    before = deepcopy(manifest)
+    new_app_before = deepcopy(new_app)
+    timestamp = "2026-01-02T00:00:00+00:00"
+
+    try:
+        if config.promote_existing_frontier and before["frontier"] is None:
+            with pytest.raises(ValueError, match="without an active frontier"):
+                apply_release_config(
+                    manifest, config, new_app=new_app, timestamp=timestamp
+                )
+            return
+        updated = apply_release_config(
+            manifest, config, new_app=new_app, timestamp=timestamp
+        )
+    finally:
+        assert manifest == before
+        assert new_app == new_app_before
+
+    assert validate_manifest(updated) == updated
+
+    target = config.new_app_target
+    if target == NewAppTarget.FRONTIER:
+        if config.promote_existing_frontier:
+            expected_channels = (before["frontier"], new_app_before)
+            retirement_reasons = {"current": "replaced-current"}
+        else:
+            expected_channels = (before["current"], new_app_before)
+            retirement_reasons = {"frontier": "replaced-frontier"}
+    elif target == NewAppTarget.CURRENT:
+        expected_channels = (new_app_before, None)
+        retirement_reasons = {
+            "current": "replaced-current",
+            "frontier": "frontier-cleared",
+        }
+    elif target == NewAppTarget.BOTH:
+        expected_channels = (new_app_before, new_app_before)
+        retirement_reasons = {
+            "current": "replaced-current",
+            "frontier": "replaced-frontier",
+        }
+    else:
+        assert updated == before
+        return
+
+    assert (updated["current"], updated["frontier"]) == expected_channels
+    expected_retirements = [
+        {
+            **before[channel],
+            "retired_at": timestamp,
+            "retirement_reason": reason,
+        }
+        for channel, reason in retirement_reasons.items()
+        if before[channel] is not None
+    ]
+    assert updated["retired"] == before["retired"] + expected_retirements
+
+
+@pytest.mark.parametrize("target", list(CleanupTarget))
+@pytest.mark.parametrize("use_previous", (False, True))
+@given(manifest=MANIFESTS, previous=MANIFESTS)
+def test_cleanup_selects_only_eligible_names(
+    target, use_previous, manifest, previous
+):
+    active = {
+        manifest[channel]["app_name"]
+        for channel in ("current", "frontier")
+        if manifest[channel] is not None
+    }
+    previous_manifest = previous if use_previous else None
+    expected_names = []
+    if target == CleanupTarget.RETIRED:
+        expected_names = list(
+            dict.fromkeys(
+                app["app_name"]
+                for app in manifest["retired"]
+                if app["app_name"] not in active
+            )
+        )
+    elif target in {CleanupTarget.CURRENT, CleanupTarget.FRONTIER}:
+        source = previous if use_previous else manifest
+        candidate = source[target.value]
+        if candidate is not None:
+            app_name = candidate["app_name"]
+            if app_name in active:
+                with pytest.raises(
+                    ValueError, match="Refusing to clean up active"
+                ):
+                    cleanup_app_names_for_target(
+                        manifest, target, previous_manifest=previous_manifest
+                    )
+                return
+            expected_names = [app_name]
+
+    assert (
+        cleanup_app_names_for_target(
+            manifest, target, previous_manifest=previous_manifest
+        )
+        == expected_names
+    )
+
+
+@given(manifest=MANIFESTS, names=st.sets(APP_NAMES | st.just("absent")))
+def test_prune_removes_only_named_retired_references(manifest, names):
+    before = deepcopy(manifest)
+    expected = [
+        app for app in before["retired"] if app["app_name"] not in names
+    ]
+
+    assert prune_cleaned_retired_apps(manifest, names) == {
+        **before,
+        "retired": expected,
+    }
+    assert manifest == before
+
+
+@given(manifest=MANIFESTS)
+def test_active_app_deployments_matches_channels(manifest):
+    current, frontier = manifest["current"], manifest["frontier"]
+    if current is None or frontier is None:
+        with pytest.raises(ValueError, match="must configure both"):
+            active_app_deployments(manifest)
+        return
+
+    shared_name = current["app_name"] == frontier["app_name"]
+    if (
+        shared_name
+        and current["package_versions"] != frontier["package_versions"]
+    ):
+        with pytest.raises(ValueError, match="conflicting package versions"):
+            active_app_deployments(manifest)
+        return
+
+    assert active_app_deployments(manifest) == [
+        {
+            "app_name": app["app_name"],
+            "package_versions": app["package_versions"],
+            "resource_profile": profile,
+        }
+        for app, profile in (
+            (current, WorkerResourceProfile.CURRENT),
+            (frontier, WorkerResourceProfile.FRONTIER),
+        )
+        if profile == WorkerResourceProfile.CURRENT or not shared_name
+    ]
+
+
+@given(versions=PACKAGE_VERSIONS)
+def test_build_app_name_is_deterministic(versions):
+    assert build_app_name(versions) == build_app_name(
+        {"us": versions["us"], "uk": versions["uk"]}
+    )
+
+
+def test_promotion_requires_frontier_before_retiring_current():
+    manifest = {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "current": _app("current-app"),
+        "frontier": None,
+        "retired": [],
+    }
+    config = ModalReleaseConfig(
+        NewAppTarget.FRONTIER, True, CleanupTarget.RETIRED
+    )
+
+    with pytest.raises(ValueError, match="without an active frontier"):
+        apply_release_config(
+            manifest, config, new_app=_app("new-frontier-app")
+        )
+
+
+def test_reused_retired_name_is_excluded_from_cleanup():
+    old_app = dict(
+        _app("reused-app"),
+        retired_at="2026-01-02T00:00:00+00:00",
+        retirement_reason="replaced-frontier",
+    )
+    manifest = {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "current": None,
+        "frontier": None,
+        "retired": [old_app],
+    }
+    config = ModalReleaseConfig(
+        NewAppTarget.FRONTIER, False, CleanupTarget.RETIRED
+    )
+    new_app = _app("reused-app", uk="2.32.0")
+
+    updated = apply_release_config(manifest, config, new_app=new_app)
+
+    assert updated["frontier"] == new_app
+    assert updated["retired"] == [old_app]
+    assert cleanup_app_names_for_target(updated, config.cleanup_target) == []
+
+
+@pytest.mark.parametrize("target", list(CleanupTarget))
+def test_cleanup_without_deploying(target):
+    shared_app = _app("shared-app")
+    manifest = {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "current": shared_app,
+        "frontier": shared_app,
+        "retired": [_app("shared-app"), _app("old-app")],
+    }
+    config = ModalReleaseConfig(NewAppTarget.NONE, False, target)
+    config.validate(allow_active_cleanup=True)
+
+    updated = apply_release_config(manifest, config)
+
+    assert updated == manifest
+    if target in {CleanupTarget.CURRENT, CleanupTarget.FRONTIER}:
+        with pytest.raises(ValueError, match="Refusing to clean up active"):
+            cleanup_app_names_for_target(
+                updated, target, previous_manifest=manifest
+            )
+    else:
+        assert cleanup_app_names_for_target(
+            updated, target, previous_manifest=manifest
+        ) == (["old-app"] if target == CleanupTarget.RETIRED else [])
 
 
 def test_default_release_promotes_frontier_and_retires_current():

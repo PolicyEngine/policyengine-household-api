@@ -3,9 +3,11 @@ import json
 import sys
 import threading
 import types
+from importlib.resources import files
 
 from flask import Response
 import pytest
+import yaml
 from policyengine_observability import ObservabilityConfig
 from policyengine_observability import ObservabilityRuntime
 from policyengine_observability import RequestObservabilityContext
@@ -1002,6 +1004,15 @@ def test_unknown_exact_package_version_returns_unprocessable_entity():
         "country_id": "us",
         "available_versions": {"current": "1.0.0", "frontier": "2.0.0"},
     }
+
+    spec_file = files("policyengine_household_api").joinpath(
+        "openapi_spec.yaml"
+    )
+    spec = yaml.safe_load(spec_file.read_text(encoding="utf-8"))
+    documented_response = spec["paths"]["/{country_id}/calculate"]["post"][
+        "responses"
+    ]["422"]["content"]["application/json"]["examples"]["unsupported_version"]
+    assert documented_response["value"] == response.get_json()
 
 
 def test_inactive_exact_package_version_returns_unprocessable_entity():

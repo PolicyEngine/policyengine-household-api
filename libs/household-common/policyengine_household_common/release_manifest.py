@@ -187,6 +187,10 @@ def apply_release_config(
 
     if config.new_app_target == NewAppTarget.FRONTIER:
         if config.promote_existing_frontier:
+            if next_manifest["frontier"] is None:
+                raise ValueError(
+                    "Cannot promote without an active frontier app"
+                )
             retired = _retire_entry(
                 retired,
                 next_manifest.get("current"),
