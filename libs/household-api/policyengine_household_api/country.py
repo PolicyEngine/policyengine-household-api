@@ -14,45 +14,72 @@ from policyengine_core.parameters import (
 from policyengine_core.parameters import get_parameter
 from policyengine_core.model_api import Enum
 from policyengine_core.periods import instant, period as parse_period
+from policyengine_core.tools import eval_expression
 import copy
 import dpath
 import math
+import numpy as np
+import re
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
+from sys import int_info
 
 
 # ---------------------------------------------------------------------------
 # Period key parsing
 # ---------------------------------------------------------------------------
 #
-# policyengine-core's `period(value)` is the canonical parser for situation
-# period keys. It returns a Period whose `unit` is one of "year" / "month" /
-# "day", and raises ValueError on garbage input. The household API only
-# distinguishes year vs. month, so we wrap that parser here.
+# Accept core aliases for single calendar periods without accepting spans.
 
 
 def _parsed_period(period_key: str):
-    """Return a Period for a string key, or None if it doesn't parse.
-
-    Wrapping policyengine-core's parser keeps the rest of this module free
-    of regex and gives one place to handle malformed keys (e.g. ``"2026-15"``).
-    """
+    """Parse a single calendar key or the special ETERNITY key."""
+    if not isinstance(period_key, str):
+        return None
     try:
-        return parse_period(period_key)
+        parsed = parse_period(period_key)
     except (TypeError, ValueError):
         return None
+    if parsed.unit == "eternity":
+        return parsed
+    if parsed.size != 1:
+        return None
+    if parsed.unit == "year" and parsed.start.month != 1:
+        return None
+    if parsed.unit in ("year", "month") and parsed.start.day != 1:
+        return None
+    return parsed
+
+
+def _calendar_key(parsed) -> str | None:
+    if parsed is None:
+        return None
+    year = f"{parsed.start.year:04d}"
+    if parsed.unit == "year":
+        return year
+    if parsed.unit == "month":
+        return f"{year}-{parsed.start.month:02d}"
+    return None
+
+
+def _canonicalize_calendar_inputs(period_map: dict) -> None:
+    """Use one engine key per calendar period, retaining output requests."""
+    inputs = {}
+    for key, value in list(period_map.items()):
+        if value is None:
+            continue
+        canonical = _calendar_key(_parsed_period(key))
+        if canonical is not None:
+            inputs[canonical] = value
+            if canonical != key:
+                del period_map[key]
+    period_map.update(inputs)
 
 
 def _is_year_key(period_key: str) -> bool:
     parsed = _parsed_period(period_key)
     return parsed is not None and parsed.unit == "year"
-
-
-def _month_key_year(period_key: str) -> str | None:
-    """Return the four-digit year if ``period_key`` parses as a month, else None."""
-    parsed = _parsed_period(period_key)
-    if parsed is None or parsed.unit != "month":
-        return None
-    return f"{parsed.start.year:04d}"
 
 
 def _is_numeric(value) -> bool:
@@ -122,7 +149,7 @@ def _walk_variable_slots(household: dict, system):
 
 
 def validate_period_keys(household: dict, system) -> None:
-    """Reject any period key that doesn't parse as a year or month.
+    """Validate calendar years and months, and native day or eternity keys.
 
     policyengine-core's ``period()`` raises on malformed strings; without
     this check the engine would silently ignore the slot and the partner
@@ -132,13 +159,19 @@ def validate_period_keys(household: dict, system) -> None:
     """
     for slot in _walk_variable_slots(household, system):
         for period_key in slot.period_map:
-            if _parsed_period(period_key) is None:
+            parsed = _parsed_period(period_key)
+            if parsed is None or parsed.unit not in (
+                "year",
+                "month",
+                slot.variable.definition_period,
+            ):
                 raise ValueError(
                     f"Invalid period key `{period_key}` for "
                     f"`{slot.variable_name}` on "
                     f"`{slot.entity_plural}/{slot.entity_id}`. "
                     f'Expected a year (e.g. "2026") or a month '
-                    f'(e.g. "2026-01").'
+                    f'(e.g. "2026-01"), or a day or ETERNITY key '
+                    f"for a variable defined at that period."
                 )
 
 
@@ -152,7 +185,7 @@ class PartialMonthlyInputWarning:
     """Partial-month input on a MONTH-defined variable, paired with an
     annual output request on another MONTH-defined variable for the same
     year. The unset months read the engine's fallback (often 0, sometimes
-    a formula-derived value) and silently inflate the annual sum.
+    a formula-derived value), which can change the annual sum.
     """
 
     variable: str
@@ -173,8 +206,8 @@ class PartialMonthlyInputWarning:
             f"the remaining {missing} months will read the engine's "
             f"fallback value (often 0, sometimes a formula-derived value), "
             f"not the value you set. Because an annual output is requested "
-            f"for {self.year}, those fallback values are summed into the annual "
-            f"total and may not match what you intended. To get an accurate "
+            f"for {self.year}, those fallback values can affect the annual "
+            f"result. To get an accurate "
             f'annual figure, either send a yearly key (`{{"{self.year}": V}}`) '
             f"or set all 12 monthly keys."
         )
@@ -192,8 +225,8 @@ def detect_period_warnings(household: dict, system) -> list[PeriodWarning]:
     - ``PartialMonthlyInputWarning`` — partial monthly input on a
       MONTH-defined variable paired with an annual output request for
       the same year on any MONTH-defined variable. The unset months read
-      the engine's fallback (often 0, sometimes a formula-derived value)
-      and silently inflate the annual sum.
+      the engine's fallback (often 0, sometimes a formula-derived value),
+      which can change the annual sum.
 
     The hosted v1 API doesn't emit any warnings; this is purely additive
     partner-facing diagnostic — the numeric output is unchanged.
@@ -210,28 +243,30 @@ def detect_period_warnings(household: dict, system) -> list[PeriodWarning]:
     for slot in _walk_variable_slots(household, system):
         is_month_var = slot.variable.definition_period == "month"
         for period_key, value in slot.period_map.items():
+            if not is_month_var:
+                continue
+            parsed = _parsed_period(period_key)
+            if parsed is None:
+                continue
+            year = f"{parsed.start.year:04d}"
             if value is None:
                 # Annual nulls on MONTH vars arm the missing-month
                 # hazard. YEAR-defined vars don't have months.
-                if is_month_var and _is_year_key(period_key):
-                    annual_month_output_years.add(period_key)
+                if parsed.unit == "year":
+                    annual_month_output_years.add(year)
                 continue
-            if not is_month_var:
-                continue
-            if _is_year_key(period_key):
+            if parsed.unit == "year":
                 years_with_year_input.add(
                     (
                         slot.variable_name,
                         slot.entity_plural,
                         slot.entity_id,
-                        period_key,
+                        year,
                     )
                 )
                 continue
-            year = _month_key_year(period_key)
-            if year is None:
+            if parsed.unit != "month":
                 continue
-            parsed = _parsed_period(period_key)
             key = (
                 slot.variable_name,
                 slot.entity_plural,
@@ -281,10 +316,7 @@ def detect_period_warnings(household: dict, system) -> list[PeriodWarning]:
 # ``set_input_divide_by_period``: treat the year value as the annual total,
 # subtract any explicit monthly inputs, and split the remainder evenly
 # across the unset months (raw float, no rounding). Boolean / string / enum
-# year values broadcast to the unset months unchanged. If the explicit
-# monthlies sum to more than the annual total, ``validate_period_budgets``
-# rejects the request with a 400 (matching the ``ValueError("Inconsistent
-# input...")`` that OpenFisca raises in the same situation).
+# year values broadcast to the unset months unchanged.
 
 
 def _is_numeric_value_type(variable) -> bool:
@@ -294,63 +326,54 @@ def _is_numeric_value_type(variable) -> bool:
 
 
 def validate_period_budgets(household: dict, system) -> None:
-    """Reject requests where all 12 monthly inputs disagree with the annual.
+    """Validate annual totals and the amount to assign to each unset month.
 
-    For numeric MONTH-defined variables, partners may send both a year key
-    (the annual total) and one or more monthly overrides. policyengine-core's
-    ``set_input_divide_by_period`` raises ``ValueError("Inconsistent input")``
-    in exactly one situation: every month of the year is explicit AND the
-    sum of those monthlies doesn't match the annual total. Partial-month
-    overrides (any number from 0 to 11 explicit months) are silently
-    accepted and the remainder is distributed across the unset months,
-    even when the remainder is negative. We mirror that exact rule so
-    partner integrations match v1 byte-for-byte.
+    Quoted amounts are resolved before conversion to the variable's storage
+    type. With 12 explicit months, compare decimal amounts. Otherwise,
+    check that the variable can store each unset month's share.
     """
     for slot in _walk_variable_slots(household, system):
         if slot.variable.definition_period != "month":
             continue
         if not _is_numeric_value_type(slot.variable):
             continue
-        _check_year_budget(
-            period_map=slot.period_map,
-            variable_name=slot.variable_name,
-            entity_plural=slot.entity_plural,
-            entity_id=slot.entity_id,
-        )
+        _check_year_budget(slot)
 
 
-def _check_year_budget(
-    period_map: dict,
-    variable_name: str,
-    entity_plural: str,
-    entity_id: str,
-) -> None:
-    for period_key, value in list(period_map.items()):
+def _check_year_budget(slot: _VariableSlot) -> None:
+    period_map = slot.period_map.copy()
+    _canonicalize_calendar_inputs(period_map)
+    for period_key, value in period_map.items():
         if not _is_year_key(period_key):
             continue
-        if not _is_numeric(value):
+        annual_value = _annual_budget_value(value, slot.variable, period_key)
+        if annual_value is None:
             continue
-        year = period_key
-        explicit_months: dict[int, float] = {}
-        for inner_key, inner_value in period_map.items():
-            if _month_key_year(inner_key) != year:
-                continue
-            if not _is_numeric(inner_value):
-                continue
-            month = _parsed_period(inner_key).start.month
-            explicit_months[month] = float(inner_value)
-        # v1 raises only when every month is explicit and the sum
-        # disagrees with the annual; partial monthlies are silently
-        # distributed (even if the remainder is negative).
+        explicit_months = _explicit_month_values(
+            period_map, period_key, slot.variable
+        )
         if len(explicit_months) < 12:
-            continue
-        explicit_sum = sum(explicit_months.values())
-        if explicit_sum != float(value):
-            raise ValueError(
-                f"Inconsistent input: monthly values for `{variable_name}` on "
-                f"`{entity_plural}/{entity_id}` in {year} sum to "
-                f"{explicit_sum}, which doesn't match the annual total {value}."
+            _monthly_budget_share(
+                annual_value, explicit_months, slot.variable, period_key
             )
+        else:
+            explicit_sum = sum(explicit_months)
+            if explicit_sum != annual_value:
+                raise ValueError(
+                    f"Inconsistent input: monthly values for `{slot.variable_name}` on "
+                    f"`{slot.entity_plural}/{slot.entity_id}` in {period_key} sum to "
+                    f"{explicit_sum}, which doesn't match the annual total {value}."
+                )
+        for month_key, month_value in _explicit_month_inputs(
+            period_map, period_key
+        ):
+            try:
+                _check_budget_storage(month_value, slot.variable)
+            except (ArithmeticError, TypeError, ValueError) as error:
+                raise ValueError(
+                    f"Monthly amount for `{slot.variable_name}` in {month_key} "
+                    "is outside the supported numeric range."
+                ) from error
 
 
 def _normalize_period_keys(household: dict, system) -> dict:
@@ -365,25 +388,29 @@ def _normalize_period_keys(household: dict, system) -> dict:
 
     Behavior per value type:
 
-    - **numeric**: the year value is treated as the annual total. Any
-      explicit monthly values for the same year are preserved (they
-      override that month) and the remainder ``V − sum(explicit)`` is
-      split evenly across the unset months as a raw float — matches
-      v1's ``163.63637``-style emission. Rounding here would introduce
-      drift the engine sums back differently.
-    - **boolean / string / enum**: the year value is broadcast unchanged
-      to the unset months. Explicit monthly values still override.
-    - **null (output request)**: the YEAR key is left alone so the engine
-      returns the annual sum across the 12 monthly values.
+    - **numeric totals**: numbers and quoted numeric inputs on numeric
+      variables supply the annual total. Explicit monthly inputs override
+      those months and the remainder is split evenly as a float.
+    - **broadcast inputs**: other year values are copied to unset months.
+      Explicit monthly values still override.
+    - **null (output request)**: the YEAR key is left alone for the engine
+      to calculate the annual result.
 
     The original household is never mutated, so the response can echo the
     partner's keys verbatim.
     """
     normalized = copy.deepcopy(household)
     for slot in _walk_variable_slots(normalized, system):
+        output_keys = [
+            key for key, value in slot.period_map.items() if value is None
+        ]
+        _canonicalize_calendar_inputs(slot.period_map)
         if slot.variable.definition_period != "month":
             continue
         _expand_year_keys_in_place(slot.period_map, slot.variable)
+        # An annual input alias may have shared a calendar year with an output.
+        for key in output_keys:
+            slot.period_map.setdefault(key, None)
     return normalized
 
 
@@ -394,56 +421,140 @@ def _expand_year_keys_in_place(period_map: dict, variable) -> None:
             continue
         value = period_map[period_key]
         if value is None:
-            # Output request — keep the YEAR key so the engine sums the months.
             continue
-        year = period_key
-        if is_numeric and _is_numeric(value):
-            _distribute_numeric_year_value(period_map, year, float(value))
+        annual_value = (
+            _annual_budget_value(value, variable, period_key)
+            if is_numeric
+            else None
+        )
+        if annual_value is not None:
+            _distribute_numeric_year_value(
+                period_map, period_key, annual_value, variable
+            )
         else:
-            _broadcast_year_value(period_map, year, value)
+            _broadcast_year_value(period_map, period_key, value)
+
+
+_JSON_NUMBER = re.compile(
+    r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+)
+
+
+def _numeric_budget_value(value, variable) -> Fraction:
+    if isinstance(value, str):
+        return _quoted_budget_value(value, variable)
+    if isinstance(value, bool):
+        value = variable.check_set_value(value)
+    return Fraction(str(value))
+
+
+def _quoted_budget_value(value: str, variable) -> Fraction:
+    literal = value.strip()
+    if _JSON_NUMBER.fullmatch(literal):
+        return _decimal_budget_value(Decimal(literal))
+
+    try:
+        evaluated = eval_expression(value)
+    except SyntaxError as error:
+        raise ValueError("Invalid quoted numeric value.") from error
+    if isinstance(evaluated, np.ndarray) and evaluated.ndim == 0:
+        evaluated = evaluated.item()
+    if _is_numeric(evaluated):
+        try:
+            decimal = Decimal(literal)
+        except InvalidOperation:
+            return Fraction(str(evaluated))
+        return _decimal_budget_value(decimal)
+    return Fraction(str(variable.check_set_value(value)))
+
+
+def _decimal_budget_value(value: Decimal) -> Fraction:
+    if not value.is_finite():
+        raise ValueError("Expected a finite numeric amount.")
+    if value.is_zero():
+        return Fraction(0)
+
+    # Bound integer expansion for values with a large exponent or coefficient.
+    _, digits, exponent = value.as_tuple()
+    digit_limit = int_info.default_max_str_digits
+    if len(digits) > digit_limit or abs(exponent) > digit_limit:
+        raise ValueError(
+            "Quoted numeric value exceeds the supported precision."
+        )
+    return Fraction(value)
+
+
+def _annual_budget_value(value, variable, year: str) -> Fraction | None:
+    if not _is_numeric(value) and not isinstance(value, str):
+        return None
+    try:
+        return _numeric_budget_value(value, variable)
+    except (ValueError, ArithmeticError) as error:
+        raise ValueError(
+            f"Expected a finite annual amount for `{variable.name}` in {year}."
+        ) from error
+
+
+def _explicit_month_inputs(period_map: dict, year: str):
+    for month in range(1, 13):
+        key = f"{year}-{month:02d}"
+        value = period_map.get(key)
+        if value is not None:
+            yield key, value
+
+
+def _explicit_month_values(
+    period_map: dict, year: str, variable
+) -> list[Fraction]:
+    values = []
+    for key, value in _explicit_month_inputs(period_map, year):
+        try:
+            values.append(_numeric_budget_value(value, variable))
+        except (ArithmeticError, TypeError, ValueError) as error:
+            raise ValueError(
+                f"Expected a finite monthly amount for `{variable.name}` in {key}."
+            ) from error
+    return values
+
+
+def _check_budget_storage(value, variable) -> None:
+    with np.errstate(over="raise", invalid="raise"):
+        if not math.isfinite(variable.check_set_value(value)):
+            raise ValueError("Expected a finite stored amount.")
+
+
+def _monthly_budget_share(
+    annual_value: Fraction,
+    explicit_months: list[Fraction],
+    variable,
+    year: str,
+) -> float:
+    remainder = annual_value - sum(explicit_months)
+    try:
+        share = float(remainder / (12 - len(explicit_months)))
+        _check_budget_storage(share, variable)
+    except (ArithmeticError, ValueError) as error:
+        raise ValueError(
+            f"Monthly remainder for `{variable.name}` in {year} "
+            "is outside the supported numeric range."
+        ) from error
+    return share
 
 
 def _distribute_numeric_year_value(
-    period_map: dict, year: str, annual_value: float
+    period_map: dict, year: str, annual_value: Fraction, variable
 ) -> None:
-    """Distribute an annual numeric V across the 12 months of ``year``.
-
-    Explicit monthly values for the same year are preserved (the partner
-    is overriding that month). The remainder ``V − sum(explicit)`` is
-    split evenly across the unset months as a raw float, matching the
-    hosted v1 API and OpenFisca's ``set_input_divide_by_period`` —
-    including the case where the remainder is negative (sum of explicit
-    months > annual). ``validate_period_budgets`` only rejects the
-    fully-explicit-12-months case where sum != annual; partial monthlies
-    are silently distributed even if that pushes the unset months
-    negative, exactly like v1.
-    """
-    explicit_months: dict[int, float] = {}
-    for inner_key, inner_value in period_map.items():
-        if _month_key_year(inner_key) != year:
-            continue
-        if not _is_numeric(inner_value):
-            continue
-        month = _parsed_period(inner_key).start.month
-        explicit_months[month] = float(inner_value)
-
-    unset_count = 12 - len(explicit_months)
-    if unset_count <= 0:
-        # All 12 months are explicit. validate_period_budgets has already
-        # confirmed they sum to == annual_value, so just remove the YEAR key.
-        del period_map[year]
-        return
-
-    remainder = annual_value - sum(explicit_months.values())
-    per_unset = remainder / unset_count
+    """Subtract explicit overrides and split the remainder across unset months."""
+    explicit_months = _explicit_month_values(period_map, year, variable)
     del period_map[year]
+
+    if len(explicit_months) == 12:
+        return
+    per_unset = _monthly_budget_share(
+        annual_value, explicit_months, variable, year
+    )
     for month in range(1, 13):
         month_key = f"{year}-{month:02d}"
-        if month in explicit_months:
-            continue
-        # Overwrite missing slots and None (output-request) slots; explicit
-        # non-null monthly inputs are already in `explicit_months` so this
-        # branch only fires for unset / null slots.
         if period_map.get(month_key) is None:
             period_map[month_key] = per_unset
 

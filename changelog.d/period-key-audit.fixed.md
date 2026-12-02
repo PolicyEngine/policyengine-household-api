@@ -1,0 +1,1 @@
+Validate calendar period keys before calculation and compare fully specified monthly budgets using decimal arithmetic. Quoted numeric annual inputs use the same budget rules, and generated monthly shares use floating-point values.
