@@ -1,6 +1,6 @@
 [project]
 name = "policyengine-household-common"
-version = "0.34.1"
+version = "0.34.2"
 description = "Shared kernel for the PolicyEngine Household API services"
 readme = "README.md"
 authors = [
