@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 from contextvars import copy_context
 from dataclasses import dataclass
+import http.client
 import json
 import logging
 import os
@@ -97,6 +98,12 @@ MODAL_REQUEST_TIMEOUT_SECONDS = 90.0
 MODAL_PROBE_TIMEOUT_SECONDS = 5.0
 MODAL_CANARY_TIMEOUT_SECONDS = 5.0
 CLOUD_RUN_WORKER_TIMEOUT_SECONDS = 180.0
+# A fallback worker reply carries the household body base64-encoded in JSON,
+# about a third larger than the body, and decoding it needs about twice the
+# reply's size at its peak. The gateway (512 MiB by default, up to 32
+# requests at once) answers larger replies with 503 rather than risk running
+# out of memory and failing every request in progress on the instance.
+FALLBACK_WORKER_REPLY_LIMIT_BYTES = 64 * 1024 * 1024
 MODAL_EXECUTOR_MAX_WORKERS = 32
 MODAL_PROBE_EXECUTOR_MAX_WORKERS = 8
 
@@ -670,7 +677,7 @@ def call_cloud_run_worker(
                     CLOUD_RUN_WORKER_TIMEOUT_SECONDS,
                 ),
             ) as response:
-                response_payload = json.loads(response.read().decode("utf-8"))
+                response_payload = _read_fallback_reply(response)
         with segment(
             SegmentName.CLOUD_RUN_RESPONSE_DECODE, backend="cloud_run"
         ):
@@ -680,12 +687,27 @@ def call_cloud_run_worker(
         error.HTTPError,
         error.URLError,
         google_auth_exceptions.GoogleAuthError,
+        http.client.HTTPException,
         json.JSONDecodeError,
         UnicodeDecodeError,
         ValueError,
     ) as exc:
         raise FallbackBackendUnavailable(str(exc)) from exc
     return response_from_worker_result(dispatch_result)
+
+
+def _read_fallback_reply(response: Any) -> Any:
+    reply_bytes = response.read(FALLBACK_WORKER_REPLY_LIMIT_BYTES + 1)
+    if len(reply_bytes) > FALLBACK_WORKER_REPLY_LIMIT_BYTES:
+        raise FallbackBackendUnavailable(
+            "Fallback worker reply is larger than "
+            f"{FALLBACK_WORKER_REPLY_LIMIT_BYTES} bytes"
+        )
+    reply_text = reply_bytes.decode("utf-8")
+    # Release the bytes before parsing, so the reply exists in at most two
+    # full copies at a time.
+    del reply_bytes
+    return json.loads(reply_text)
 
 
 def warm_cloud_run_worker(resolved: ResolvedFailoverChannel) -> None:

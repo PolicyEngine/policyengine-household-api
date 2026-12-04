@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 from typing import Any
 
 from policyengine_household_common.routing_metadata import (
@@ -77,4 +78,6 @@ def _decode_body(value: Any) -> bytes:
         return b""
     if not isinstance(value, str):
         raise ValueError("Dispatch body must be base64-encoded text")
-    return base64.b64decode(value.encode("ascii"))
+    # binascii reads an ASCII str in place; base64.b64decode would first copy
+    # it to bytes, which for a large body is one more full copy.
+    return binascii.a2b_base64(value)
