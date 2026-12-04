@@ -26,9 +26,13 @@ from policyengine_household_failover.cloud_run_gateway import (
     probe_modal_worker,
     warm_cloud_run_worker,
 )
+from policyengine_household_common.cloud_run_responses import (
+    STREAMED_RESPONSE_THRESHOLD_BYTES,
+)
 from policyengine_household_common.dispatch_codec import (
     encode_dispatch_response,
 )
+from policyengine_household_common.gateway import response_from_worker_result
 from policyengine_household_common.routing_metadata import (
     MODAL_ROUTING_PAYLOAD_KEY,
 )
@@ -621,6 +625,37 @@ def test_forced_cloud_run_app_level_500_returns_response(monkeypatch):
     assert response.get_json() == {"status": "error"}
     assert response.headers["X-PolicyEngine-Backend"] == "cloud_run"
     assert response.headers["X-PolicyEngine-Primary-State"] == "healthy"
+
+
+@pytest.mark.parametrize("forced_backend", ["", "cloud_run"])
+def test_gateway_sends_large_worker_results_without_content_length(
+    monkeypatch, forced_backend
+):
+    monkeypatch.setenv("HOUSEHOLD_FAILOVER_FORCE_BACKEND", forced_backend)
+    worker_body = b"x" * (STREAMED_RESPONSE_THRESHOLD_BYTES + 1)
+
+    def large_worker_response(*_args):
+        return response_from_worker_result(
+            {
+                "status_code": 200,
+                "body": worker_body,
+                "headers": [("Content-Type", "application/json")],
+            }
+        )
+
+    client = _client(
+        modal_request=large_worker_response,
+        fallback_request=large_worker_response,
+    )
+
+    response = client.post("/us/calculate", json={"household": {}})
+
+    assert response.status_code == 200
+    assert "Content-Length" not in response.headers
+    assert response.headers["X-PolicyEngine-Backend"] == (
+        forced_backend or "modal"
+    )
+    assert response.get_data() == worker_body
 
 
 def test_modal_call_failure_needs_canary_failure_before_fallback():

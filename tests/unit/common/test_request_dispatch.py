@@ -131,6 +131,7 @@ def test_response_from_worker_result_builds_flask_response():
     ("body_size_bytes", "expect_streamed"),
     [
         (STREAMED_RESPONSE_THRESHOLD_BYTES, False),
+        (STREAMED_RESPONSE_THRESHOLD_BYTES + 1, True),
         (CLOUD_RUN_BUFFERED_RESPONSE_LIMIT_BYTES + 1, True),
     ],
 )
@@ -155,6 +156,63 @@ def test_response_from_worker_result_streams_only_bodies_over_threshold(
     assert response.status_code == 200
     assert response.headers["Content-Type"] == "application/json"
     if expect_streamed:
+        assert "Content-Length" not in response.headers
+    else:
+        assert response.headers["Content-Length"] == str(body_size_bytes)
+    assert response.get_data() == worker_body
+
+
+def _gateway_app_returning(worker_result):
+    gateway_app = Flask(__name__)
+
+    @gateway_app.get("/analytics/calculate/requests")
+    def analytics_requests():
+        return response_from_worker_result(worker_result)
+
+    return gateway_app
+
+
+def test_response_from_worker_result_treats_none_body_as_empty():
+    gateway_app = _gateway_app_returning(
+        {
+            "status_code": 200,
+            "body": None,
+            "headers": [("X-Worker", "modal")],
+        }
+    )
+
+    response = gateway_app.test_client().get("/analytics/calculate/requests")
+
+    assert response.status_code == 200
+    assert response.get_data() == b""
+    assert response.headers["X-Worker"] == "modal"
+
+
+@pytest.mark.parametrize(
+    "body_size_bytes",
+    [1024, STREAMED_RESPONSE_THRESHOLD_BYTES + 1],
+)
+def test_response_from_worker_result_ignores_worker_framing_headers(
+    body_size_bytes,
+):
+    worker_body = b"x" * body_size_bytes
+    gateway_app = _gateway_app_returning(
+        {
+            "status_code": 200,
+            "body": worker_body,
+            "headers": [
+                ("Content-Type", "application/json"),
+                ("Content-Length", "1"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+        }
+    )
+
+    response = gateway_app.test_client().get("/analytics/calculate/requests")
+
+    assert response.status_code == 200
+    assert "Transfer-Encoding" not in response.headers
+    if body_size_bytes > STREAMED_RESPONSE_THRESHOLD_BYTES:
         assert "Content-Length" not in response.headers
     else:
         assert response.headers["Content-Length"] == str(body_size_bytes)
