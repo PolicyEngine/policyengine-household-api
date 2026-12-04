@@ -15,6 +15,9 @@ CLOUD_RUN_BUFFERED_RESPONSE_LIMIT_BYTES = 32 * 1024 * 1024
 # between releases cannot push a buffered response over it.
 STREAMED_RESPONSE_THRESHOLD_BYTES = 16 * 1024 * 1024
 STREAMED_RESPONSE_CHUNK_BYTES = 1024 * 1024
+# Werkzeug and Gunicorn decide how the body is framed; a value passed in from
+# a worker result would contradict that choice.
+_FRAMING_HEADERS = frozenset({"content-length", "transfer-encoding"})
 
 
 def cloud_run_body_response(
@@ -30,9 +33,14 @@ def cloud_run_body_response(
     ``Content-Length`` header. Larger bodies are returned from a generator,
     so Werkzeug does not compute ``Content-Length`` and Gunicorn sends them
     with ``Transfer-Encoding: chunked``, which Cloud Run does not size-limit.
+    ``Content-Length`` and ``Transfer-Encoding`` in ``headers`` are dropped.
     """
 
-    response_headers = list(headers or [])
+    response_headers = [
+        (name, value)
+        for name, value in headers or []
+        if name.lower() not in _FRAMING_HEADERS
+    ]
     if len(body) <= STREAMED_RESPONSE_THRESHOLD_BYTES:
         return Response(
             body,

@@ -123,7 +123,7 @@ def response_from_worker_result(result: WorkerResult) -> Response:
     buffered; see ``cloud_run_body_response``.
     """
 
-    body = result.get("body", b"")
+    body = result.get("body") or b""
     if isinstance(body, str):
         body = body.encode("utf-8")
     return cloud_run_body_response(
