@@ -13,11 +13,14 @@ from policyengine_core.parameters import (
 )
 from policyengine_core.parameters import get_parameter
 from policyengine_core.model_api import Enum
-from policyengine_core.periods import instant, period as parse_period
+from policyengine_core.periods import ETERNITY, MONTH, YEAR, instant
+from policyengine_core.periods import period as parse_period
+from policyengine_core.tools import eval_expression
+from policyengine_core.variables import QuantityType
 import copy
-import dpath
 import math
 from dataclasses import dataclass
+from datetime import date
 
 
 # ---------------------------------------------------------------------------
@@ -87,14 +90,8 @@ class _VariableSlot:
     period_map: dict
 
 
-def _walk_variable_slots(household: dict, system):
-    """Yield a ``_VariableSlot`` for every (entity, variable) period map.
-
-    Skips the top-level ``axes`` list, any non-dict value, and any
-    variable name the system doesn't recognize (Pydantic rejects unknown
-    names upstream; this is defense-in-depth so a stray key can't crash
-    the walk).
-    """
+def _walk_period_maps(household: dict):
+    """Yield the location and contents of each variable's period map."""
     for entity_plural, entities in (household or {}).items():
         if entity_plural == "axes" or not isinstance(entities, dict):
             continue
@@ -102,18 +99,51 @@ def _walk_variable_slots(household: dict, system):
             if not isinstance(entity_data, dict):
                 continue
             for variable_name, period_map in entity_data.items():
-                if not isinstance(period_map, dict):
+                if isinstance(period_map, dict):
+                    yield entity_plural, entity_id, variable_name, period_map
+
+
+def _walk_variable_slots(household: dict, system):
+    """Yield period maps for variables recognized by the system."""
+    for (
+        entity_plural,
+        entity_id,
+        variable_name,
+        period_map,
+    ) in _walk_period_maps(household):
+        variable = system.variables.get(variable_name)
+        if variable is not None:
+            yield _VariableSlot(
+                entity_plural=entity_plural,
+                entity_id=entity_id,
+                variable_name=variable_name,
+                variable=variable,
+                period_map=period_map,
+            )
+
+
+def validate_numeric_input_strings(household: dict, system) -> None:
+    """Reject non-finite input before the model casts to its storage dtype."""
+    for slot in _walk_variable_slots(household, system):
+        if slot.variable.value_type not in (int, float):
+            continue
+        for period_key, value in slot.period_map.items():
+            if not isinstance(value, str):
+                continue
+            try:
+                number = float(value)
+            except ValueError:
+                # Core also accepts numeric expressions in string inputs.
+                try:
+                    number = float(eval_expression(value))
+                except (SyntaxError, TypeError, ValueError, ArithmeticError):
                     continue
-                variable = system.variables.get(variable_name)
-                if variable is None:
-                    continue
-                yield _VariableSlot(
-                    entity_plural=entity_plural,
-                    entity_id=entity_id,
-                    variable_name=variable_name,
-                    variable=variable,
-                    period_map=period_map,
+            if not math.isfinite(number):
+                location = (
+                    f"household.{slot.entity_plural}.{slot.entity_id}."
+                    f"{slot.variable_name}.{period_key}"
                 )
+                raise ValueError(f"`{location}` must be a finite number.")
 
 
 # ---------------------------------------------------------------------------
@@ -121,8 +151,19 @@ def _walk_variable_slots(household: dict, system):
 # ---------------------------------------------------------------------------
 
 
+def _can_calculate_period(period, variable) -> bool:
+    definition = variable.definition_period
+    if definition == ETERNITY:
+        return True
+    if definition == MONTH and period.unit == YEAR:
+        return True
+    if definition == YEAR and period.unit == MONTH:
+        return period.size == 1 or variable.quantity_type == QuantityType.STOCK
+    return period.unit == definition and period.size == 1
+
+
 def validate_period_keys(household: dict, system) -> None:
-    """Reject any period key that doesn't parse as a year or month.
+    """Reject unparseable keys and incompatible output periods.
 
     policyengine-core's ``period()`` raises on malformed strings; without
     this check the engine would silently ignore the slot and the partner
@@ -131,14 +172,24 @@ def validate_period_keys(household: dict, system) -> None:
     period-key strings today, so this is the single defensive checkpoint.
     """
     for slot in _walk_variable_slots(household, system):
-        for period_key in slot.period_map:
-            if _parsed_period(period_key) is None:
+        for period_key, value in slot.period_map.items():
+            parsed = _parsed_period(period_key)
+            if parsed is None or parsed.size < 1:
                 raise ValueError(
                     f"Invalid period key `{period_key}` for "
                     f"`{slot.variable_name}` on "
                     f"`{slot.entity_plural}/{slot.entity_id}`. "
                     f'Expected a year (e.g. "2026") or a month '
-                    f'(e.g. "2026-01").'
+                    f'(e.g. "2026-01") with a positive duration.'
+                )
+            if value is None and not _can_calculate_period(
+                parsed, slot.variable
+            ):
+                raise ValueError(
+                    f"Period `{period_key}` is incompatible with "
+                    f"`{slot.variable_name}` on "
+                    f"`{slot.entity_plural}/{slot.entity_id}` "
+                    f"(defined per {slot.variable.definition_period})."
                 )
 
 
@@ -531,6 +582,10 @@ def _cast_bool(value) -> bool:
     )
 
 
+class CalculationInputError(ValueError):
+    """A caller-correctable input error detected during calculation."""
+
+
 class PolicyEngineCountry:
     def __init__(self, country_package_name: str, country_id: str):
         self.country_package_name = country_package_name
@@ -843,7 +898,16 @@ class PolicyEngineCountry:
         if node_type in (int, float):
             # Ints are stored as floats: reform values may be fractional
             # and interpolation expects one numeric type.
-            return float(value)
+            message = (
+                f"Policy parameter `{parameter.name}` must be a finite number."
+            )
+            try:
+                number = float(value)
+            except OverflowError as error:
+                raise CalculationInputError(message) from error
+            if not math.isfinite(number):
+                raise CalculationInputError(message)
+            return number
         # Core restricts parameter values to float/int/bool/None/list;
         # lists (and any future type) coerce through their constructor.
         return node_type(value)
@@ -862,9 +926,8 @@ class PolicyEngineCountry:
         Called directly, raises ``ValueError`` for malformed period keys
         or uncastable values. The calculate endpoint validates policy
         period keys before entering its calculation handler and returns
-        those validation failures as 400 responses. Value-cast failures
-        occur inside the calculation handler and therefore surface as 500
-        responses, preserving the API's existing behavior.
+        those validation failures and non-finite numeric values as 400
+        responses. Other value-cast failures still surface as 500 responses.
         """
         if not reform:
             return None
@@ -944,38 +1007,27 @@ class PolicyEngineCountry:
     def _axes_result_values_standard(
         self, result, count_entities: int, entity_index: int, variable
     ) -> list:
-        """Reshape an axes-scan result into this entity's value list.
-
-        Decode enum names before reshaping. Keep the existing float cast for
-        every other value type so numerical axes results retain their stable
-        API representation.
-        """
+        """Reshape an axes-scan result into this entity's value list."""
         if variable.value_type == Enum:
-            return (
-                result.decode_to_str()
-                .reshape((-1, count_entities))
-                .T[entity_index]
-                .tolist()
-            )
+            result = result.decode_to_str()
+        elif variable.value_type is str:
+            result = result.astype(str)
+        elif variable.value_type is not date:
+            result = result.astype(float)
 
-        values = (
-            result.astype(float)
-            .reshape((-1, count_entities))
-            .T[entity_index]
-            .tolist()
-        )
-        if any(math.isinf(value) for value in values):
-            raise ValueError("Infinite value")
-        return values
+        values = result.reshape((-1, count_entities)).T[entity_index].tolist()
+        if variable.value_type in (Enum, str):
+            return values
+        if variable.value_type is date:
+            return [_json_result_date(value) for value in values]
+        return [_json_result_float(value) for value in values]
 
     def _axes_result_values_uk(
         self, result, count_entities: int, entity_index: int, variable
     ) -> list:
         """UK axes results: enums arrive as decoded string arrays.
 
-        The wrapper Simulation decodes enum results before returning, so
-        the standard float cast would raise and the axes error handler
-        would silently null the slot; return the names instead.
+        The wrapper Simulation decodes enum results before returning.
         """
         if variable.value_type == Enum:
             return (
@@ -1012,6 +1064,17 @@ class PolicyEngineCountry:
         normalized_household = _normalize_period_keys(
             household, self.tax_benefit_system
         )
+        axes = normalized_household.get("axes")
+        if axes:
+            # The wire format also allows one axis object per dimension.
+            axes = [
+                [
+                    dict(axis, count=int(axis["count"]))
+                    for axis in (entry if isinstance(entry, list) else [entry])
+                ]
+                for entry in axes
+            ]
+            normalized_household["axes"] = axes
 
         system, simulation = self._build_simulation(
             normalized_household, reform
@@ -1023,6 +1086,11 @@ class PolicyEngineCountry:
         household = json.loads(json.dumps(household))
 
         requested_computations = get_requested_computations(household)
+        scan_points = (
+            math.prod(dimension[0]["count"] for dimension in axes)
+            if simulation.has_axes
+            else 1
+        )
 
         for (
             entity_plural,
@@ -1030,74 +1098,79 @@ class PolicyEngineCountry:
             variable_name,
             period,
         ) in requested_computations:
+            variable = system.get_variable(variable_name)
             try:
-                variable = system.get_variable(variable_name)
                 result = simulation.calculate(variable_name, period)
-                population = simulation.get_population(entity_plural)
-                if "axes" in household:
-                    count_entities = len(household[entity_plural])
-                    entity_index = 0
-                    for _entity_id in household[entity_plural].keys():
-                        if _entity_id == entity_id:
-                            break
-                        entity_index += 1
-                    household[entity_plural][entity_id][variable_name][
-                        period
-                    ] = self._axes_result_values(
-                        result, count_entities, entity_index, variable
+            except ValueError as error:
+                prerequisite = variable.requires_computation_after
+                # Core raises a plain ValueError for this particular request
+                # error. Other ValueErrors can come from model internals.
+                if prerequisite and str(error).startswith(
+                    f"Variable {variable_name} requires {prerequisite} "
+                    "to be requested first."
+                ):
+                    raise CalculationInputError(
+                        f"`{variable_name}` requires `{prerequisite}` "
+                        "to be requested first."
+                    ) from error
+                raise
+            entities = household[entity_plural]
+            population = simulation.get_population(entity_plural)
+            if "axes" in household:
+                # Core appends the scan point index to each expanded ID.
+                first_id = (
+                    f"{entity_id}0" if simulation.has_axes else entity_id
+                )
+                entity_index = population.get_index(first_id)
+                entity_result = self._axes_result_values(
+                    result,
+                    population.count // scan_points,
+                    entity_index,
+                    variable,
+                )
+            else:
+                entity_index = population.get_index(entity_id)
+                if variable.value_type == Enum:
+                    entity_result = self._enum_result_name(
+                        result, entity_index
                     )
+                elif variable.value_type is float:
+                    entity_result = _json_result_float(
+                        float(str(result[entity_index]))
+                    )
+                elif variable.value_type is str:
+                    entity_result = str(result[entity_index])
                 else:
-                    entity_index = population.get_index(entity_id)
-                    if variable.value_type == Enum:
-                        entity_result = self._enum_result_name(
-                            result, entity_index
-                        )
-                    elif variable.value_type is float:
-                        entity_result = float(str(result[entity_index]))
-                        # Convert infinities to JSON infinities
-                        if entity_result == float("inf"):
-                            entity_result = "Infinity"
-                        elif entity_result == float("-inf"):
-                            entity_result = "-Infinity"
-                    elif variable.value_type is str:
-                        entity_result = str(result[entity_index])
-                    else:
-                        entity_result = result.tolist()[entity_index]
+                    entity_result = result.tolist()[entity_index]
+                    if variable.value_type is date:
+                        entity_result = _json_result_date(entity_result)
 
-                    household[entity_plural][entity_id][variable_name][
-                        period
-                    ] = entity_result
-            except Exception as e:
-                if "axes" in household:
-                    pass
-                else:
-                    household[entity_plural][entity_id][variable_name][
-                        period
-                    ] = None
-                    print(
-                        f"Error computing {variable_name} for {entity_id}: {e}"
-                    )
+            entities[entity_id][variable_name][period] = entity_result
 
         return household
 
 
+def _json_result_float(value: float) -> float | str | None:
+    if math.isnan(value):
+        return None
+    if math.isinf(value):
+        return "Infinity" if value > 0 else "-Infinity"
+    return value
+
+
+def _json_result_date(value: date | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
 def get_requested_computations(household: dict):
-    requested_computations = dpath.search(
-        household,
-        "*/*/*/*",
-        afilter=lambda t: t is None,
-        yielded=True,
-    )
-    requested_computation_data = []
-
-    for computation in requested_computations:
-        path = computation[0]
-        entity_plural, entity_id, variable_name, period = path.split("/")
-        requested_computation_data.append(
-            (entity_plural, entity_id, variable_name, period)
+    return [
+        (entity_plural, entity_id, variable_name, period)
+        for entity_plural, entity_id, variable_name, period_map in _walk_period_maps(
+            household
         )
-
-    return requested_computation_data
+        for period, value in period_map.items()
+        if value is None
+    ]
 
 
 COUNTRIES = {

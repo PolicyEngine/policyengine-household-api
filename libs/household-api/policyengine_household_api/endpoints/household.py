@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 from flask import Response, request
 from policyengine_observability import record_error
 from policyengine_observability import segment
@@ -7,7 +8,9 @@ from policyengine_observability import set_attribute
 from pydantic import ValidationError
 from policyengine_household_api.country import (
     COUNTRIES,
+    CalculationInputError,
     detect_period_warnings,
+    validate_numeric_input_strings,
     validate_period_budgets,
     validate_period_keys,
     validate_policy_periods,
@@ -32,6 +35,7 @@ from policyengine_household_api.utils.validate_country import validate_country
 # be used to DoS the compute pool. Keep these conservative.
 MAX_AXES_ENTRIES = 10
 MAX_AXES_COUNT = 100
+MAX_AXES_POINTS = MAX_AXES_COUNT**2
 
 
 # Per-country household schemas used to validate inbound /calculate
@@ -64,6 +68,23 @@ def _validate_household_payload(country_id: str, household_json: dict) -> None:
         raise ValueError(f"Invalid household payload: {e}")
 
 
+def _validate_finite_numbers(value, path: list[str | int]) -> None:
+    if isinstance(value, dict):
+        children = value.items()
+    elif isinstance(value, list):
+        children = enumerate(value)
+    else:
+        if isinstance(value, float) and not math.isfinite(value):
+            location = ".".join(str(key) for key in path)
+            raise ValueError(f"`{location}` must be a finite number.")
+        return
+
+    for key, child in children:
+        path.append(key)
+        _validate_finite_numbers(child, path)
+        path.pop()
+
+
 def _validate_axes(household_json: dict) -> None:
     """Validate the optional `axes` field's shape and size."""
     axes = household_json.get("axes")
@@ -79,10 +100,24 @@ def _validate_axes(household_json: dict) -> None:
             f"got {len(axes)}"
         )
 
+    scan_points = 1
     for i, entry in enumerate(axes):
+        counts = []
         for axis in _axes_entry_specs(entry, i):
             _validate_axis_name(axis, i)
-            _validate_axis_count(axis, i)
+            counts.append(_validate_axis_count(axis, i))
+        if not counts:
+            raise ValueError(f"'axes[{i}]' must contain at least one axis")
+        if len(set(counts)) != 1:
+            raise ValueError(
+                f"Parallel axes in 'axes[{i}]' must have the same count"
+            )
+        scan_points *= counts[0]
+    if scan_points > MAX_AXES_POINTS:
+        raise ValueError(
+            f"'axes' may generate at most {MAX_AXES_POINTS} scan points; "
+            f"got {scan_points}"
+        )
 
 
 def _axes_entry_specs(entry, index: int) -> list[dict]:
@@ -97,10 +132,10 @@ def _axes_entry_specs(entry, index: int) -> list[dict]:
     return axes
 
 
-def _validate_axis_count(axis: dict, index: int) -> None:
+def _validate_axis_count(axis: dict, index: int) -> int:
     count = axis.get("count")
     if count is None:
-        return
+        raise ValueError(f"'axes[{index}].count' is required")
 
     count_int = _parse_axis_count(count, index)
     if count_int < 1 or count_int > MAX_AXES_COUNT:
@@ -108,6 +143,7 @@ def _validate_axis_count(axis: dict, index: int) -> None:
             f"'axes[{index}].count' must be between 1 and "
             f"{MAX_AXES_COUNT}; got {count_int}"
         )
+    return count_int
 
 
 def _validate_axis_name(axis: dict, index: int) -> None:
@@ -118,9 +154,16 @@ def _validate_axis_name(axis: dict, index: int) -> None:
 
 def _parse_axis_count(count, index: int) -> int:
     try:
-        return int(count)
-    except (TypeError, ValueError):
+        count_int = int(count)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(
+            f"'axes[{index}].count' must be an integer"
+        ) from error
+    if isinstance(count, bool) or (
+        isinstance(count, float) and count != count_int
+    ):
         raise ValueError(f"'axes[{index}].count' must be an integer")
+    return count_int
 
 
 @validate_country
@@ -151,7 +194,11 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
     try:
         with segment(SegmentName.PAYLOAD_VALIDATION):
             _validate_household_payload(country_id, household_json)
+            _validate_finite_numbers(household_json, ["household"])
             _validate_axes(household_json)
+            validate_numeric_input_strings(
+                household_json, country.tax_benefit_system
+            )
     except ValueError as e:
         record_error(e, handled=True, status_code=400, include_stack=False)
         return _json_response(
@@ -226,6 +273,7 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
     try:
         with segment(SegmentName.PAYLOAD_VALIDATION):
             validate_policy_periods(policy_json)
+            _validate_finite_numbers(policy_json, ["policy"])
     except ValueError as e:
         record_error(e, handled=True, status_code=400, include_stack=False)
         return _json_response(
@@ -237,6 +285,27 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
         result: dict
         with segment(SegmentName.CALCULATION):
             result = country.calculate(household_json, policy_json)
+        response_body = dict(
+            status="ok",
+            message=None,
+            result=result,
+            policyengine_bundle=dict(country.policyengine_bundle),
+        )
+
+        warning_messages = [w.message for w in deprecation_warnings] + [
+            w.message for w in period_warnings
+        ]
+        if warning_messages:
+            # Serialize to strings on the wire; the structured dataclasses
+            # stay available for any future caller that wants the fields.
+            response_body["warnings"] = warning_messages
+
+        return _json_response(response_body, status=200)
+    except CalculationInputError as e:
+        record_error(e, handled=True, status_code=400, include_stack=False)
+        return _json_response(
+            {"status": "error", "message": str(e)}, status=400
+        )
     except Exception as e:
         logging.exception(e)
         record_error(e, handled=True, status_code=500)
@@ -249,25 +318,8 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
             status=500,
         )
 
-    response_body = dict(
-        status="ok",
-        message=None,
-        result=result,
-        policyengine_bundle=dict(country.policyengine_bundle),
-    )
-
-    warning_messages = [w.message for w in deprecation_warnings] + [
-        w.message for w in period_warnings
-    ]
-    if warning_messages:
-        # Serialize to strings on the wire; the structured dataclasses
-        # stay available for any future caller that wants the fields.
-        response_body["warnings"] = warning_messages
-
-    return _json_response(response_body, status=200)
-
 
 def _json_response(payload: dict, *, status: int) -> Response:
     with segment(SegmentName.RESPONSE_SERIALIZATION):
-        body = json.dumps(payload)
+        body = json.dumps(payload, allow_nan=False)
     return Response(body, status, mimetype="application/json")

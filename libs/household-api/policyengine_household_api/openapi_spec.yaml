@@ -484,7 +484,12 @@ components:
           $ref: "#/components/schemas/EntityGroup"
         axes:
           type: array
-          description: Optional scan axes. Each axis can vary one variable over a bounded range.
+          description: >-
+            Optional scan axes. Each entry defines one scan dimension.
+            Parallel axes in a dimension must have the same count. The
+            product of the counts across dimensions must be at most
+            10,000 scan points. Invalid counts or a product above this
+            limit return HTTP 400.
           items:
             $ref: "#/components/schemas/AxisEntry"
       additionalProperties:
@@ -529,10 +534,11 @@ components:
         - type: object
           additionalProperties: true
     AxisEntry:
-      description: A single axis specification or a crossed list of axis specifications.
+      description: A single axis specification or a nonempty list of parallel axes.
       oneOf:
         - $ref: "#/components/schemas/Axis"
         - type: array
+          minItems: 1
           items:
             $ref: "#/components/schemas/Axis"
     Axis:
