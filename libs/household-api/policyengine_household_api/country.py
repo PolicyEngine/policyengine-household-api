@@ -489,7 +489,9 @@ def validate_policy_periods(policy_json: Union[dict, None]) -> None:
             )
         for time_period in changes:
             parts = str(time_period).split(".")
-            if len(parts) != 2 or not all(_is_valid_instant(part) for part in parts):
+            if len(parts) != 2 or not all(
+                _is_valid_instant(part) for part in parts
+            ):
                 raise ValueError(
                     f"Invalid policy period key `{time_period}` for "
                     f"`{parameter_name}`. Expected two dot-separated "
@@ -724,9 +726,9 @@ class PolicyEngineCountry:
                     dict(value=value.name, label=value.value)
                     for value in variable.possible_values
                 ]
-                variable_data[variable_name][
-                    "defaultValue"
-                ] = variable.default_value.name
+                variable_data[variable_name]["defaultValue"] = (
+                    variable.default_value.name
+                )
         return variable_data
 
     def build_parameters(self) -> dict:
@@ -746,7 +748,9 @@ class PolicyEngineCountry:
                     ),
                 }
             elif isinstance(parameter, ParameterScaleBracket):
-                bracket_index = int(parameter.name[parameter.name.index("[") + 1 : -1])
+                bracket_index = int(
+                    parameter.name[parameter.name.index("[") + 1 : -1]
+                )
                 # Set the label to 'first bracket' for the first bracket, 'second bracket' for the second, etc.
                 bracket_label = f"bracket {bracket_index + 1}"
                 parameter_data[parameter.name] = {
@@ -843,7 +847,9 @@ class PolicyEngineCountry:
         # lists (and any future type) coerce through their constructor.
         return node_type(value)
 
-    def _cast_reform_values(self, reform: Union[dict, None]) -> Union[dict, None]:
+    def _cast_reform_values(
+        self, reform: Union[dict, None]
+    ) -> Union[dict, None]:
         """Validate a policy dict's period keys and cast every value.
 
         Both simulation builders consume the result: the standard builder
@@ -952,7 +958,10 @@ class PolicyEngineCountry:
             )
 
         values = (
-            result.astype(float).reshape((-1, count_entities)).T[entity_index].tolist()
+            result.astype(float)
+            .reshape((-1, count_entities))
+            .T[entity_index]
+            .tolist()
         )
         if any(math.isinf(value) for value in values):
             raise ValueError("Infinite value")
@@ -968,7 +977,9 @@ class PolicyEngineCountry:
         would silently null the slot; return the names instead.
         """
         if variable.value_type == Enum:
-            return result.reshape((-1, count_entities)).T[entity_index].tolist()
+            return (
+                result.reshape((-1, count_entities)).T[entity_index].tolist()
+            )
         return self._axes_result_values_standard(
             result, count_entities, entity_index, variable
         )
@@ -1001,7 +1012,9 @@ class PolicyEngineCountry:
             household, self.tax_benefit_system
         )
 
-        system, simulation = self._build_simulation(normalized_household, reform)
+        system, simulation = self._build_simulation(
+            normalized_household, reform
+        )
 
         # Independent clone for the response-building loop below, which
         # mutates `household` to fill in computed values. Not related to
@@ -1027,15 +1040,17 @@ class PolicyEngineCountry:
                         if _entity_id == entity_id:
                             break
                         entity_index += 1
-                    household[entity_plural][entity_id][variable_name][period] = (
-                        self._axes_result_values(
-                            result, count_entities, entity_index, variable
-                        )
+                    household[entity_plural][entity_id][variable_name][
+                        period
+                    ] = self._axes_result_values(
+                        result, count_entities, entity_index, variable
                     )
                 else:
                     entity_index = population.get_index(entity_id)
                     if variable.value_type == Enum:
-                        entity_result = self._enum_result_name(result, entity_index)
+                        entity_result = self._enum_result_name(
+                            result, entity_index
+                        )
                     elif variable.value_type is float:
                         entity_result = float(str(result[entity_index]))
                         # Convert infinities to JSON infinities
@@ -1062,8 +1077,12 @@ class PolicyEngineCountry:
                 if "axes" in household:
                     pass
                 else:
-                    household[entity_plural][entity_id][variable_name][period] = None
-                    print(f"Error computing {variable_name} for {entity_id}: {e}")
+                    household[entity_plural][entity_id][variable_name][
+                        period
+                    ] = None
+                    print(
+                        f"Error computing {variable_name} for {entity_id}: {e}"
+                    )
 
         return household
 

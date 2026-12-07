@@ -44,7 +44,9 @@ class TestCalculateEndpoint:
 
         assert response.status_code == 404
 
-    def test__given_legacy_ai_explainer_flag__does_not_return_tree_uuid(self, client):
+    def test__given_legacy_ai_explainer_flag__does_not_return_tree_uuid(
+        self, client
+    ):
         response = client.post(
             "/us/calculate",
             json={
@@ -205,7 +207,10 @@ class TestCalculateEndpoint:
         payload = json.loads(response.data)
         assert payload["status"] == "ok"
         # CTC still computes — non-medical outputs are unaffected.
-        assert payload["result"]["tax_units"]["tax_unit"]["ctc"]["2024"] is not None
+        assert (
+            payload["result"]["tax_units"]["tax_unit"]["ctc"]["2024"]
+            is not None
+        )
         # The deprecation warning is surfaced in the response.
         assert "warnings" in payload
         assert any(
@@ -238,7 +243,10 @@ class TestCalculateEndpoint:
         assert response.status_code == 200
         payload = json.loads(response.data)
         assert payload["status"] == "ok"
-        assert payload["result"]["tax_units"]["tax_unit"]["ctc"]["2024"] is not None
+        assert (
+            payload["result"]["tax_units"]["tax_unit"]["ctc"]["2024"]
+            is not None
+        )
         assert any(
             "medical_out_of_pocket_expenses" in w and "axes[0][0].name" in w
             for w in payload["warnings"]
@@ -359,7 +367,8 @@ class TestCalculateEndpoint:
         payload = json.loads(response.data)
         assert payload["status"] == "error"
         assert any(
-            "Variable `definitely_not_a_variable`" in error and "axes[0].name" in error
+            "Variable `definitely_not_a_variable`" in error
+            and "axes[0].name" in error
             for error in payload["errors"]
         )
 
@@ -378,7 +387,9 @@ class TestCalculateEndpoint:
         assert response.status_code == 400
         payload = json.loads(response.data)
         assert payload["status"] == "error"
-        assert "'axes[0].name' must be a non-empty string" in payload["message"]
+        assert (
+            "'axes[0].name' must be a non-empty string" in payload["message"]
+        )
 
     def test__analytics_enabled__captures_overlong_variable_names(
         self, client, calculate_analytics_capture
@@ -401,7 +412,9 @@ class TestCalculateEndpoint:
         )
 
         assert response.status_code == 400
-        summary = calculate_analytics_capture.variable_summary(long_variable_name)
+        summary = calculate_analytics_capture.variable_summary(
+            long_variable_name
+        )
         assert summary.variable_name == long_variable_name
         assert summary.availability_status == "unsupported"
 
@@ -432,7 +445,8 @@ class TestCalculateEndpoint:
         overlong_summaries = [
             summary
             for summary in calculate_analytics_capture.variable_summaries
-            if summary.variable_name in {first_variable_name, second_variable_name}
+            if summary.variable_name
+            in {first_variable_name, second_variable_name}
         ]
         assert len(overlong_summaries) == 2
         assert {summary.variable_name for summary in overlong_summaries} == {
@@ -524,7 +538,9 @@ class TestPolicyPeriodValidation:
             ),
         ],
     )
-    def test__given_invalid_policy_periods__raises_value_error(self, policy, message):
+    def test__given_invalid_policy_periods__raises_value_error(
+        self, policy, message
+    ):
         with pytest.raises(ValueError) as error:
             validate_policy_periods(policy)
 
@@ -543,7 +559,9 @@ class TestPolicyPeriodValidation:
     def test__given_valid_policy_periods__does_not_raise(self, policy):
         validate_policy_periods(policy)
 
-    def test__given_malformed_policy_period__endpoint_returns_400(self, client):
+    def test__given_malformed_policy_period__endpoint_returns_400(
+        self, client
+    ):
         response = client.post(
             "/us/calculate",
             json={
@@ -641,7 +659,9 @@ class TestPolicyPeriodValidation:
             monkeypatch.setattr(sim, "calculate", _raise_on_calc)
             return system, sim
 
-        monkeypatch.setattr(us_country, "_build_simulation", _build_with_conflict)
+        monkeypatch.setattr(
+            us_country, "_build_simulation", _build_with_conflict
+        )
         response = client.post(
             "/us/calculate",
             json={"household": valid_household_requesting_ctc_calculation},
