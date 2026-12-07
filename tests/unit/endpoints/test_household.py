@@ -611,3 +611,28 @@ class TestPolicyPeriodValidation:
         assert response.status_code == 400
         payload = json.loads(response.data)
         assert payload["message"] == "Invalid household variables."
+
+    def test__given_geography_conflict_error__endpoint_returns_400(
+        self, client, monkeypatch
+    ):
+        class GeographyConflictError(ValueError):
+            pass
+
+        from policyengine_household_api.country import COUNTRIES
+
+        def _raise_conflict(*_args, **_kwargs):
+            raise GeographyConflictError(
+                "Incompatible geographic inputs: state_code='CA', zip_code='10001'."
+            )
+
+        monkeypatch.setattr(COUNTRIES["us"], "calculate", _raise_conflict)
+        response = client.post(
+            "/us/calculate",
+            json={"household": valid_household_requesting_ctc_calculation},
+            headers=TestCalculateEndpoint.auth_headers,
+        )
+
+        assert response.status_code == 400
+        payload = json.loads(response.data)
+        assert payload["status"] == "error"
+        assert "Incompatible geographic inputs" in payload["message"]

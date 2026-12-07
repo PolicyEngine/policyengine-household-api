@@ -238,6 +238,12 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
         with segment(SegmentName.CALCULATION):
             result = country.calculate(household_json, policy_json)
     except Exception as e:
+        if isinstance(e, ValueError) and type(e).__name__ == "GeographyConflictError":
+            record_error(e, handled=True, status_code=400, include_stack=False)
+            return _json_response(
+                {"status": "error", "message": str(e)},
+                status=400,
+            )
         logging.exception(e)
         record_error(e, handled=True, status_code=500)
         response_body = dict(
