@@ -238,13 +238,27 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
         with segment(SegmentName.CALCULATION):
             result = country.calculate(household_json, policy_json)
     except Exception as e:
-        if (
-            isinstance(e, ValueError)
-            and type(e).__name__ == "GeographyConflictError"
-        ):
-            record_error(e, handled=True, status_code=400, include_stack=False)
+        conflict_err: BaseException | None = None
+        cur: BaseException | None = e
+        seen: set[int] = set()
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            if (
+                isinstance(cur, ValueError)
+                and type(cur).__name__ == "GeographyConflictError"
+            ):
+                conflict_err = cur
+                break
+            cur = cur.__cause__ or cur.__context__
+        if conflict_err is not None:
+            record_error(
+                conflict_err,
+                handled=True,
+                status_code=400,
+                include_stack=False,
+            )
             return _json_response(
-                {"status": "error", "message": str(e)},
+                {"status": "error", "message": str(conflict_err)},
                 status=400,
             )
         logging.exception(e)

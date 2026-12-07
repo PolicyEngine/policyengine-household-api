@@ -672,3 +672,56 @@ class TestPolicyPeriodValidation:
         payload = json.loads(response.data)
         assert payload["status"] == "error"
         assert "Calculation-time geography conflict" in payload["message"]
+
+    def test__given_wrapped_calculation_time_geography_conflict__endpoint_returns_400(
+        self, client, monkeypatch
+    ):
+        class GeographyConflictError(ValueError):
+            pass
+
+        from policyengine_household_api.country import COUNTRIES
+
+        us_country = COUNTRIES["us"]
+        orig_build = us_country._build_simulation
+
+        def _build_with_wrapped_conflict(normalized_household, reform):
+            system, sim = orig_build(normalized_household, reform)
+
+            def _raise_on_calc(*_args, **_kwargs):
+                conflict = GeographyConflictError(
+                    "Wrapped geography conflict: state_code='CA', zip_code='10001'."
+                )
+                raise RuntimeError("model formula failed") from conflict
+
+            monkeypatch.setattr(sim, "calculate", _raise_on_calc)
+            return system, sim
+
+        monkeypatch.setattr(
+            us_country, "_build_simulation", _build_with_wrapped_conflict
+        )
+        response = client.post(
+            "/us/calculate",
+            json={"household": valid_household_requesting_ctc_calculation},
+            headers=TestCalculateEndpoint.auth_headers,
+        )
+
+        assert response.status_code == 400
+        payload = json.loads(response.data)
+        assert payload["status"] == "error"
+        assert "Wrapped geography conflict" in payload["message"]
+
+    def test__given_axes_requesting_string_geography_id__keeps_string_type(
+        self,
+    ):
+        import numpy as np
+        from policyengine_household_api.country import COUNTRIES
+
+        us_country = COUNTRIES["us"]
+
+        class _StrVar:
+            value_type = str
+
+        res = us_country._axes_result_values_standard(
+            np.array(["06001", "06001"]), 1, 0, _StrVar()
+        )
+        assert res == ["06001", "06001"]

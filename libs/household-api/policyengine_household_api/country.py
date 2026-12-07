@@ -956,6 +956,13 @@ class PolicyEngineCountry:
                 .T[entity_index]
                 .tolist()
             )
+        if variable.value_type is str:
+            return [
+                v.decode("utf-8") if isinstance(v, bytes) else str(v)
+                for v in result.reshape((-1, count_entities))
+                .T[entity_index]
+                .tolist()
+            ]
 
         values = (
             result.astype(float)
