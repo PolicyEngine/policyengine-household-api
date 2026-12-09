@@ -723,6 +723,170 @@ class TestPolicyPeriodValidation:
             ),
         }
 
+    def test__given_construction_conflict_only_in_context__endpoint_returns_400(
+        self, client, monkeypatch
+    ):
+        class GeographyConflictError(ValueError):
+            pass
+
+        from policyengine_household_api.country import COUNTRIES
+
+        def _build_with_divergent_chain(*_args, **_kwargs):
+            # The wrapper's explicit cause is unrelated, so the conflict
+            # is reachable only through the wrapper's __context__.
+            try:
+                raise GeographyConflictError(
+                    "Context-only construction conflict: state_code='CA', zip_code='10001'."
+                )
+            except GeographyConflictError:
+                raise RuntimeError("wrapper") from ValueError("secondary")
+
+        monkeypatch.setattr(
+            COUNTRIES["us"], "_build_simulation", _build_with_divergent_chain
+        )
+        response = client.post(
+            "/us/calculate",
+            json={"household": valid_household_requesting_ctc_calculation},
+            headers=TestCalculateEndpoint.auth_headers,
+        )
+
+        assert response.status_code == 400
+        assert json.loads(response.data) == {
+            "status": "error",
+            "code": "geography_conflict",
+            "message": (
+                "Context-only construction conflict: state_code='CA', zip_code='10001'."
+            ),
+        }
+
+    def test__given_calculation_conflict_only_in_context__endpoint_returns_400(
+        self, client, monkeypatch
+    ):
+        class GeographyConflictError(ValueError):
+            pass
+
+        from policyengine_household_api.country import COUNTRIES
+
+        us_country = COUNTRIES["us"]
+        orig_build = us_country._build_simulation
+
+        def _build_with_divergent_chain(normalized_household, reform):
+            system, sim = orig_build(normalized_household, reform)
+
+            def _raise_on_calc(*_args, **_kwargs):
+                # The wrapper's explicit cause is unrelated, so the
+                # conflict is reachable only through its __context__.
+                try:
+                    raise GeographyConflictError(
+                        "Context-only calculation conflict: state_code='CA', zip_code='10001'."
+                    )
+                except GeographyConflictError:
+                    raise RuntimeError("wrapper") from ValueError("secondary")
+
+            monkeypatch.setattr(sim, "calculate", _raise_on_calc)
+            return system, sim
+
+        monkeypatch.setattr(
+            us_country, "_build_simulation", _build_with_divergent_chain
+        )
+        response = client.post(
+            "/us/calculate",
+            json={"household": valid_household_requesting_ctc_calculation},
+            headers=TestCalculateEndpoint.auth_headers,
+        )
+
+        assert response.status_code == 400
+        assert json.loads(response.data) == {
+            "status": "error",
+            "code": "geography_conflict",
+            "message": (
+                "Context-only calculation conflict: state_code='CA', zip_code='10001'."
+            ),
+        }
+
+    def test__given_cyclic_error_chain_at_construction__endpoint_returns_500(
+        self, client, monkeypatch
+    ):
+        from policyengine_household_api.country import COUNTRIES
+
+        raised = []
+
+        def _build_with_cyclic_chain(*_args, **_kwargs):
+            first = RuntimeError("cyclic chain")
+            second = ValueError("cyclic partner")
+            # first -> second -> first through __context__, and second
+            # -> first through __cause__ too, so a walk over both links
+            # ends only by skipping exceptions it has already seen.
+            first.__context__ = second
+            second.__context__ = first
+            second.__cause__ = first
+            raised.append((first, second))
+            raise first
+
+        monkeypatch.setattr(
+            COUNTRIES["us"], "_build_simulation", _build_with_cyclic_chain
+        )
+        response = client.post(
+            "/us/calculate",
+            json={"household": valid_household_requesting_ctc_calculation},
+            headers=TestCalculateEndpoint.auth_headers,
+        )
+
+        assert response.status_code == 500
+        assert json.loads(response.data) == {
+            "status": "error",
+            "message": "Error calculating household under policy: cyclic chain",
+        }
+        # The raise left the loop intact, so the walk did meet a cycle.
+        [(first, second)] = raised
+        assert first.__context__ is second
+        assert second.__context__ is first
+
+    def test__given_cyclic_error_chain_at_calculation__variable_stays_null(
+        self, client, monkeypatch
+    ):
+        from policyengine_household_api.country import COUNTRIES
+
+        us_country = COUNTRIES["us"]
+        orig_build = us_country._build_simulation
+        raised = []
+
+        def _build_with_cyclic_chain(normalized_household, reform):
+            system, sim = orig_build(normalized_household, reform)
+
+            def _raise_on_calc(*_args, **_kwargs):
+                first = RuntimeError("cyclic chain")
+                second = ValueError("cyclic partner")
+                first.__context__ = second
+                second.__context__ = first
+                second.__cause__ = first
+                raised.append((first, second))
+                raise first
+
+            monkeypatch.setattr(sim, "calculate", _raise_on_calc)
+            return system, sim
+
+        monkeypatch.setattr(
+            us_country, "_build_simulation", _build_with_cyclic_chain
+        )
+        response = client.post(
+            "/us/calculate",
+            json={"household": valid_household_requesting_ctc_calculation},
+            headers=TestCalculateEndpoint.auth_headers,
+        )
+
+        # No conflict on the loop, so the per-variable error stays
+        # null with HTTP 200, as for any other calculation error.
+        assert response.status_code == 200
+        payload = json.loads(response.data)
+        assert payload["status"] == "ok"
+        assert payload["result"]["tax_units"]["tax_unit"]["ctc"] == {
+            "2024": None
+        }
+        [(first, second)] = raised
+        assert first.__context__ is second
+        assert second.__context__ is first
+
     def test__given_axes_requesting_string_geography_id__keeps_string_type(
         self,
     ):
