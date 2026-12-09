@@ -33,6 +33,11 @@ from policyengine_household_api.utils.validate_country import validate_country
 MAX_AXES_ENTRIES = 10
 MAX_AXES_COUNT = 100
 
+# The 400 body's ``code`` when the country model's geography resolver
+# raises GeographyConflictError: conflicting or unknown geography inputs.
+# Clients branch on it rather than on the message.
+GEOGRAPHY_CONFLICT_CODE = "geography_conflict"
+
 
 # Per-country household schemas used to validate inbound /calculate
 # payloads. The `us` and `uk` models extend the generic base with the
@@ -258,7 +263,11 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
                 include_stack=False,
             )
             return _json_response(
-                {"status": "error", "message": str(conflict_err)},
+                {
+                    "status": "error",
+                    "code": GEOGRAPHY_CONFLICT_CODE,
+                    "message": str(conflict_err),
+                },
                 status=400,
             )
         logging.exception(e)

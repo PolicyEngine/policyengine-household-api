@@ -633,9 +633,13 @@ class TestPolicyPeriodValidation:
         )
 
         assert response.status_code == 400
-        payload = json.loads(response.data)
-        assert payload["status"] == "error"
-        assert "Incompatible geographic inputs" in payload["message"]
+        assert json.loads(response.data) == {
+            "status": "error",
+            "code": "geography_conflict",
+            "message": (
+                "Incompatible geographic inputs: state_code='CA', zip_code='10001'."
+            ),
+        }
 
     def test__given_calculation_time_geography_conflict__endpoint_returns_400(
         self, client, monkeypatch
@@ -669,9 +673,13 @@ class TestPolicyPeriodValidation:
         )
 
         assert response.status_code == 400
-        payload = json.loads(response.data)
-        assert payload["status"] == "error"
-        assert "Calculation-time geography conflict" in payload["message"]
+        assert json.loads(response.data) == {
+            "status": "error",
+            "code": "geography_conflict",
+            "message": (
+                "Calculation-time geography conflict: state_code='CA', zip_code='10001'."
+            ),
+        }
 
     def test__given_wrapped_calculation_time_geography_conflict__endpoint_returns_400(
         self, client, monkeypatch
@@ -705,10 +713,15 @@ class TestPolicyPeriodValidation:
             headers=TestCalculateEndpoint.auth_headers,
         )
 
+        # The body carries the resolver's message, not the wrapper's.
         assert response.status_code == 400
-        payload = json.loads(response.data)
-        assert payload["status"] == "error"
-        assert "Wrapped geography conflict" in payload["message"]
+        assert json.loads(response.data) == {
+            "status": "error",
+            "code": "geography_conflict",
+            "message": (
+                "Wrapped geography conflict: state_code='CA', zip_code='10001'."
+            ),
+        }
 
     def test__given_axes_requesting_string_geography_id__keeps_string_type(
         self,
