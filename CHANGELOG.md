@@ -1,3 +1,11 @@
+## [0.34.4] - 2026-12-09
+
+### Changed
+
+- Update PolicyEngine US to 2.186.3.
+  Update PolicyEngine Core to 3.40.0 as required by US.
+
+
 ## [0.34.3] - 2026-12-07
 
 ### Fixed
