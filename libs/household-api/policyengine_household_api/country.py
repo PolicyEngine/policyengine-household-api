@@ -945,9 +945,10 @@ class PolicyEngineCountry:
     ) -> list:
         """Reshape an axes-scan result into this entity's value list.
 
-        Decode enum names before reshaping. Keep the existing float cast for
-        every other value type so numerical axes results retain their stable
-        API representation.
+        Decode enum names before reshaping, and keep string values (such as
+        geography ids) as strings. Keep the existing float cast for every other
+        value type so numerical axes results retain their stable API
+        representation.
         """
         if variable.value_type == Enum:
             return (
