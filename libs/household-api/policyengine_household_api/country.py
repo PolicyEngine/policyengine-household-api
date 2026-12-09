@@ -1074,13 +1074,23 @@ class PolicyEngineCountry:
                         period
                     ] = entity_result
             except Exception as e:
-                cur: BaseException | None = e
+                # Walk both links of every exception in the chain, as the
+                # /calculate endpoint does: a wrapper raised with an
+                # unrelated ``from`` cause keeps the conflict in
+                # ``__context__``. Depth-first, cause before context, and
+                # the seen ids end the walk on a cyclic chain.
+                pending: list[BaseException] = [e]
                 seen: set[int] = set()
-                while cur is not None and id(cur) not in seen:
+                while pending:
+                    cur = pending.pop()
+                    if id(cur) in seen:
+                        continue
                     seen.add(id(cur))
                     if type(cur).__name__ == "GeographyConflictError":
                         raise
-                    cur = cur.__cause__ or cur.__context__
+                    for link in (cur.__context__, cur.__cause__):
+                        if link is not None:
+                            pending.append(link)
                 if "axes" in household:
                     pass
                 else:

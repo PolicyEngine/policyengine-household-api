@@ -243,10 +243,17 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
         with segment(SegmentName.CALCULATION):
             result = country.calculate(household_json, policy_json)
     except Exception as e:
+        # Walk both links of every exception in the chain: a wrapper
+        # raised with an unrelated ``from`` cause keeps the conflict in
+        # ``__context__``. Depth-first, cause before context, and the
+        # seen ids end the walk on a cyclic chain.
         conflict_err: BaseException | None = None
-        cur: BaseException | None = e
+        pending: list[BaseException] = [e]
         seen: set[int] = set()
-        while cur is not None and id(cur) not in seen:
+        while pending:
+            cur = pending.pop()
+            if id(cur) in seen:
+                continue
             seen.add(id(cur))
             if (
                 isinstance(cur, ValueError)
@@ -254,7 +261,9 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
             ):
                 conflict_err = cur
                 break
-            cur = cur.__cause__ or cur.__context__
+            for link in (cur.__context__, cur.__cause__):
+                if link is not None:
+                    pending.append(link)
         if conflict_err is not None:
             record_error(
                 conflict_err,
