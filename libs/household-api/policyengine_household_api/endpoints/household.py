@@ -33,6 +33,11 @@ from policyengine_household_api.utils.validate_country import validate_country
 MAX_AXES_ENTRIES = 10
 MAX_AXES_COUNT = 100
 
+# The 400 body's ``code`` when the country model's geography resolver
+# raises GeographyConflictError: conflicting or unknown geography inputs.
+# Clients branch on it rather than on the message.
+GEOGRAPHY_CONFLICT_CODE = "geography_conflict"
+
 
 # Per-country household schemas used to validate inbound /calculate
 # payloads. The `us` and `uk` models extend the generic base with the
@@ -238,6 +243,42 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
         with segment(SegmentName.CALCULATION):
             result = country.calculate(household_json, policy_json)
     except Exception as e:
+        # Walk both links of every exception in the chain: a wrapper
+        # raised with an unrelated ``from`` cause keeps the conflict in
+        # ``__context__``. Depth-first, cause before context, and the
+        # seen ids end the walk on a cyclic chain.
+        conflict_err: BaseException | None = None
+        pending: list[BaseException] = [e]
+        seen: set[int] = set()
+        while pending:
+            cur = pending.pop()
+            if id(cur) in seen:
+                continue
+            seen.add(id(cur))
+            if (
+                isinstance(cur, ValueError)
+                and type(cur).__name__ == "GeographyConflictError"
+            ):
+                conflict_err = cur
+                break
+            for link in (cur.__context__, cur.__cause__):
+                if link is not None:
+                    pending.append(link)
+        if conflict_err is not None:
+            record_error(
+                conflict_err,
+                handled=True,
+                status_code=400,
+                include_stack=False,
+            )
+            return _json_response(
+                {
+                    "status": "error",
+                    "code": GEOGRAPHY_CONFLICT_CODE,
+                    "message": str(conflict_err),
+                },
+                status=400,
+            )
         logging.exception(e)
         record_error(e, handled=True, status_code=500)
         response_body = dict(
