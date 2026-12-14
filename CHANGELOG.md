@@ -1,3 +1,11 @@
+## [0.34.5] - 2026-12-14
+
+### Fixed
+
+- Require canonical unpadded base64url and reject excessively nested JSON when reading JWT headers for signing key selection.
+  Require joserfc 1.7.2 or newer so signature verification also rejects padded JWT headers.
+
+
 ## [0.34.4] - 2026-12-09
 
 ### Changed
