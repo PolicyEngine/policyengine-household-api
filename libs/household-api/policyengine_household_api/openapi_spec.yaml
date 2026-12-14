@@ -55,7 +55,12 @@ paths:
     post:
       summary: Calculate household and policy without storing data
       operationId: get_calculate
-      description: Lightweight endpoint for passing in household JSON objects and calculating without storing data. Specify the country ID.
+      description: >-
+        Calculate household outcomes for the specified country without storing
+        data. If any requested calculation fails, the API fails the entire
+        request, with or without axes. The error response omits `result`,
+        `warnings` and `policyengine_bundle`, even if earlier calculations
+        succeeded.
       security:
         - bearerAuth: []
       parameters:
@@ -157,7 +162,10 @@ paths:
                       data_version: null
                       dataset: null
         "400":
-          description: Invalid request payload, unsupported household variable, or malformed policy period key.
+          description: >-
+            The API rejected the request because of invalid inputs, scan
+            axes or periods, an unsupported variable, a missing prerequisite,
+            numeric overflow or a non-finite value.
           content:
             application/json:
               schema:
@@ -211,7 +219,11 @@ paths:
                       current: "1.0.0"
                       frontier: "2.0.0"
         "500":
-          description: Error calculating household under policy.
+          description: >-
+            The API encountered an unexpected error during validation,
+            calculation or serialization, or a policy value failed a type
+            conversion for a reason other than numeric overflow or a
+            non-finite value.
           content:
             application/json:
               schema:
@@ -452,11 +464,12 @@ components:
             period-keyed values, e.g.
             {"gov.hmrc.income_tax.allowances.personal_allowance.amount":
             {"2026-01-01.2026-12-31": 15000}}. Each period key must be two
-            dot-separated instants (start.stop). Values are cast to the
-            parameter's type; boolean parameters accept true/false,
-            "true"/"false", "1"/"0", or the numbers 0/1. Malformed period
-            keys return a 400. Values that cannot be cast to the parameter's
-            type return a 500 with a descriptive message.
+            dot-separated instants (start.stop). The API casts each value to
+            the parameter's type. Boolean parameters accept true/false,
+            "true"/"false", "1"/"0", or the numbers 0/1. The API returns
+            HTTP 400 for malformed period keys, numeric overflow or non-finite
+            values, including values that become non-finite during conversion.
+            Other failed casts return HTTP 500 with a descriptive message.
           additionalProperties: true
         version:
           type: string
@@ -485,11 +498,13 @@ components:
         axes:
           type: array
           description: >-
-            Optional scan axes. Each entry defines one scan dimension.
-            Parallel axes in a dimension must have the same count. The
-            product of the counts across dimensions must be at most
-            10,000 scan points. Invalid counts or a product above this
-            limit return HTTP 400.
+            Each entry defines one scan dimension. An inner list pairs
+            parallel axes that share a count and entity type. Separate
+            dimensions form a cross product. No two axes may target the
+            same variable, period and entity index. The API drops deprecated
+            axes before checking counts and limits. It accepts up to 10
+            dimensions and 10,000 scan points, multiplying one count per
+            dimension. Invalid scans return HTTP 400.
           items:
             $ref: "#/components/schemas/AxisEntry"
       additionalProperties:
@@ -523,10 +538,10 @@ components:
       example:
         "2025": 50000
     HouseholdValue:
-      description: A model input or output value for one period.
-      nullable: true
+      description: A model input or output for one period. Supply null to request a calculation.
       oneOf:
         - type: number
+          nullable: true
         - type: string
         - type: boolean
         - type: array
@@ -555,18 +570,31 @@ components:
           example: employment_income
         period:
           type: string
-          description: Period to scan.
+          description: A period that PolicyEngine Core can parse.
           example: "2025"
+        index:
+          type: integer
+          description: Zero-based index of the entity to scan.
+          default: 0
         min:
           type: number
+          description: Finite starting value.
           example: 0
         max:
           type: number
+          description: Finite ending value.
           example: 100000
         count:
-          type: integer
-          minimum: 1
-          maximum: 100
+          description: >-
+            Number of scan points from 1 through 100. Supply an integer,
+            an integral float or a string of digits, such as 2, 2.0 or "2".
+          oneOf:
+            - type: number
+              minimum: 1
+              maximum: 100
+              multipleOf: 1
+            - type: string
+              pattern: '^0*([1-9][0-9]?|100)$'
           example: 11
     CalculateSuccessResponse:
       type: object
@@ -595,6 +623,16 @@ components:
     CalculationResult:
       type: object
       description: Calculated household data, keyed by entity group, entity ID, variable name, and period.
+      properties:
+        axes:
+          type: array
+          maxItems: 10
+          description: >-
+            Echoes the scan dimensions that remain after the API drops
+            deprecated axes. Each dimension keeps its original object or
+            list form, period spelling and count type.
+          items:
+            $ref: "#/components/schemas/AxisEntry"
       additionalProperties:
         $ref: "#/components/schemas/EntityGroup"
     PolicyEngineBundle:

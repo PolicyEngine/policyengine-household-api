@@ -1,2 +1,5 @@
-Preserve literal household entity IDs and return valid JSON for non-finite calculation results. Preserve string and infinite values in axes scans, surface calculation errors, and safely serialize parameter values.
-Axes requests must use matching counts within each scan dimension. Requests above 10,000 scan points return HTTP 400.
+The calculate endpoints preserve literal entity IDs, group scan results by entity and keep strings intact. They return dates as ISO strings, NaN as null and infinities as "Infinity" or "-Infinity". Parameter metadata also preserves NumPy scalars and converts tuples to arrays.
+
+Scans accept flat and nested axes and echo the submitted periods and count types. After dropping deprecated axes with warnings, the API allows up to 10 dimensions and 10,000 points. Each axis needs finite bounds and a count from 1 to 100. Parallel axes must share a count and entity type. Invalid periods, duplicate targets and other invalid scans return HTTP 400.
+
+The API returns HTTP 400 for invalid numeric expressions, numeric overflow, non-finite inputs, incompatible output periods and missing calculation prerequisites. Other policy cast failures and unexpected errors return JSON with HTTP 500. If any requested calculation fails, the entire request fails, with or without axes. The API omits `result`, `warnings` and `policyengine_bundle` even if earlier calculations succeeded.

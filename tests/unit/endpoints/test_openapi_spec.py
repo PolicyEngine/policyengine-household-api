@@ -3,13 +3,12 @@ import re
 
 import pytest
 import yaml
+from openapi_schema_validator import OAS30Validator
 from openapi_spec_validator import validate
-from yaml.constructor import ConstructorError
-from yaml.resolver import BaseResolver
-
 from policyengine_household_api import api
 from policyengine_household_api.constants import COUNTRIES
-
+from yaml.constructor import ConstructorError
+from yaml.resolver import BaseResolver
 
 HTTP_METHODS = {"delete", "get", "patch", "post", "put"}
 INTENTIONALLY_UNDOCUMENTED_OPERATIONS = {
@@ -127,6 +126,42 @@ def test_calculate_documents_all_supported_countries():
     )
 
     assert set(country_parameter["schema"]["enum"]) == set(COUNTRIES)
+
+
+@pytest.mark.parametrize(
+    "count,nested", [(2, False), (2.0, True), ("2", False)]
+)
+def test_calculate_scan_matches_openapi_schema(client, count, nested):
+    axis = {
+        "name": "age",
+        "period": "year:2024",
+        "min": 30,
+        "max": 31,
+        "count": count,
+    }
+    payload = {
+        "household": {
+            "people": {"p": {"age": {"2024": None}}},
+            "axes": [[axis]] if nested else [axis],
+        }
+    }
+    spec = api.load_openapi_spec()
+    operation = spec["paths"]["/{country_id}/calculate"]["post"]
+    request = operation["requestBody"]["content"]["application/json"]["schema"]
+    success = operation["responses"]["200"]["content"]["application/json"][
+        "schema"
+    ]
+    OAS30Validator({**request, "components": spec["components"]}).validate(
+        payload
+    )
+
+    response = client.post("/us/calculate", json=payload)
+
+    assert response.status_code == 200
+    assert response.json["result"]["axes"] == payload["household"]["axes"]
+    OAS30Validator({**success, "components": spec["components"]}).validate(
+        response.json
+    )
 
 
 def test_home_response_matches_openapi_schema(client):

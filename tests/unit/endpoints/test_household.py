@@ -2,8 +2,11 @@ import json
 
 import pytest
 from policyengine_household_api.constants import COUNTRY_PACKAGE_VERSIONS
-from policyengine_household_api.country import validate_policy_periods
-from policyengine_household_api.endpoints.household import _validate_axes
+from policyengine_household_api.country import (
+    COUNTRIES,
+    normalize_axes,
+    validate_policy_periods,
+)
 from policyengine_household_common.routing_metadata import (
     REQUESTED_VERSION_ENVIRON_KEY,
     RESOLVED_CHANNEL_ENVIRON_KEY,
@@ -218,7 +221,10 @@ class TestCalculateEndpoint:
             for w in payload["warnings"]
         )
 
-    def test__deprecated_axis_name__is_dropped_with_warning(self, client):
+    @pytest.mark.parametrize("counts", [(2,), (100, 100, 2), (1,) * 11])
+    def test__deprecated_axis_name__is_dropped_with_warning(
+        self, client, counts
+    ):
         household = {
             **valid_household_requesting_ctc_calculation,
             "axes": [
@@ -228,9 +234,10 @@ class TestCalculateEndpoint:
                         "period": "2024",
                         "min": 0,
                         "max": 1000,
-                        "count": 2,
+                        "count": count,
                     }
                 ]
+                for count in counts
             ],
         }
 
@@ -243,14 +250,49 @@ class TestCalculateEndpoint:
         assert response.status_code == 200
         payload = json.loads(response.data)
         assert payload["status"] == "ok"
+        assert "axes" not in payload["result"]
         assert (
             payload["result"]["tax_units"]["tax_unit"]["ctc"]["2024"]
             is not None
         )
-        assert any(
-            "medical_out_of_pocket_expenses" in w and "axes[0][0].name" in w
-            for w in payload["warnings"]
+        assert len(payload["warnings"]) == len(counts)
+        for index, warning in enumerate(payload["warnings"]):
+            assert "medical_out_of_pocket_expenses" in warning
+            assert f"axes[{index}][0].name" in warning
+
+    def test__deprecated_axis__does_not_affect_parallel_count(self, client):
+        dropped = {
+            "name": "medical_out_of_pocket_expenses",
+            "period": "2024",
+            "min": 0,
+            "max": 1000,
+            "count": 4,
+        }
+        kept = {
+            "name": "age",
+            "period": "2024",
+            "min": 30,
+            "max": 31,
+            "count": 2,
+        }
+        household = {
+            "people": {"p": {"age": {"2024": None}}},
+            "axes": [[dropped, kept]],
+        }
+
+        response = client.post(
+            "/us/calculate",
+            json={"household": household},
+            headers=self.auth_headers,
         )
+
+        assert response.status_code == 200
+        payload = response.json
+        assert payload["result"]["axes"] == [[kept]]
+        assert payload["result"]["people"]["p"]["age"]["2024"] == [30, 31]
+        assert len(payload["warnings"]) == 1
+        assert "medical_out_of_pocket_expenses" in payload["warnings"][0]
+        assert "axes[0][0].name" in payload["warnings"][0]
 
     def test__unknown_input_variable__returns_400_with_errors(self, client):
         household = {
@@ -471,6 +513,24 @@ class TestAxesValidation:
                 "'axes[0].count' must be an integer",
             ),
             (
+                {"axes": [{"name": "age", "count": "1_0"}]},
+                "'axes[0].count' must be an integer",
+            ),
+            (
+                {
+                    "axes": [
+                        {
+                            "name": "age",
+                            "count": 2,
+                            "min": 30,
+                            "max": 31,
+                            "index": True,
+                        }
+                    ]
+                },
+                "'axes[0].index' must be an integer",
+            ),
+            (
                 {"axes": [{"name": ["employment_income"], "count": 2}]},
                 "'axes[0].name' must be a non-empty string",
             ),
@@ -521,7 +581,7 @@ class TestAxesValidation:
     )
     def test__given_invalid_axes__raises_value_error(self, household, message):
         with pytest.raises(ValueError) as error:
-            _validate_axes(household)
+            normalize_axes(household, COUNTRIES["us"].tax_benefit_system)
 
         assert message in str(error.value)
 
@@ -530,19 +590,33 @@ class TestAxesValidation:
         [
             {},
             {"axes": []},
-            {"axes": [{"name": "employment_income", "count": "2"}]},
+            {
+                "axes": [
+                    {
+                        "name": "employment_income",
+                        "count": "2",
+                        "min": 0,
+                        "max": 100,
+                    }
+                ]
+            },
             {
                 "axes": [
                     [
-                        {"name": "employment_income", "count": 2},
-                        {"name": "age", "count": 2.0},
+                        {
+                            "name": "employment_income",
+                            "count": 2,
+                            "min": 0,
+                            "max": 100,
+                        },
+                        {"name": "age", "count": 2.0, "min": 30, "max": 31},
                     ]
                 ]
             },
         ],
     )
     def test__given_valid_axes__does_not_raise(self, household):
-        _validate_axes(household)
+        normalize_axes(household, COUNTRIES["us"].tax_benefit_system)
 
 
 class TestPolicyPeriodValidation:
