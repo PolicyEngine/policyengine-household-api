@@ -1,3 +1,33 @@
+## [0.34.4] - 2026-12-09
+
+### Changed
+
+- Update PolicyEngine US to 2.186.3.
+  Update PolicyEngine Core to 3.40.0 as required by US.
+
+
+## [0.34.3] - 2026-12-07
+
+### Fixed
+
+- Fixed failures of Household API responses larger than 32 MiB, such as large `/analytics/calculate/requests` pages: Cloud Run replaced them with HTTP 500 (HTTP 503 from the gateway when the Cloud Run fallback worker served them, from about 24 MiB). The Cloud Run gateway and fallback worker now send bodies over 16 MiB with chunked transfer encoding, which Cloud Run does not size-limit, instead of as one buffered response. While the fallback worker serves requests, the gateway answers with HTTP 503 any response whose household body is over about 48 MiB (a 64 MiB fallback reply), to bound its memory use.
+
+
+## [0.34.2] - 2026-12-02
+
+### Changed
+
+- Update PolicyEngine US to 2.162.1.
+  Update PolicyEngine Core to 3.37.2 as required by US.
+
+
+## [0.34.1] - 2026-12-01
+
+### Fixed
+
+- Applied request rate limits per caller in the Cloud Run gateway, counting by Auth0 client ID or client IP. Modal and Cloud Run workers skip their own limits, which counted every caller as `127.0.0.1`, for requests the gateway has already counted. The gateway rejects request paths that contain an encoded `?`, `#` or control character.
+
+
 ## [0.34.0] - 2026-11-24
 
 ### Added
