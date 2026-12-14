@@ -163,9 +163,12 @@ paths:
                       dataset: null
         "400":
           description: >-
-            The API rejected the request because of invalid inputs, scan
-            axes or periods, an unsupported variable, a missing prerequisite,
-            numeric overflow or a non-finite value.
+            The API requires a JSON object. It rejects invalid inputs, scan
+            axes or periods, unsupported variables and missing prerequisites.
+            The numeric range check rejects only values that Python cannot
+            represent as finite floats. A finite value such as 1e40 for
+            employment_income still passes this check even if it exceeds
+            the model's storage range.
           content:
             application/json:
               schema:
@@ -221,9 +224,9 @@ paths:
         "500":
           description: >-
             The API encountered an unexpected error during validation,
-            calculation or serialization, or a policy value failed a type
-            conversion for a reason other than numeric overflow or a
-            non-finite value.
+            calculation or serialization. It also returns HTTP 500 for
+            policy conversion failures outside the numeric range check
+            described under HTTP 400.
           content:
             application/json:
               schema:
@@ -467,8 +470,8 @@ components:
             dot-separated instants (start.stop). The API casts each value to
             the parameter's type. Boolean parameters accept true/false,
             "true"/"false", "1"/"0", or the numbers 0/1. The API returns
-            HTTP 400 for malformed period keys, numeric overflow or non-finite
-            values, including values that become non-finite during conversion.
+            HTTP 400 for malformed period keys or numbers that Python cannot
+            represent as finite floats, including non-finite conversion results.
             Other failed casts return HTTP 500 with a descriptive message.
           additionalProperties: true
         version:
@@ -569,12 +572,15 @@ components:
           description: Variable name to scan.
           example: employment_income
         period:
-          type: string
-          description: A period that PolicyEngine Core can parse.
+          description: A period string or integer year compatible with the variable.
+          oneOf:
+            - type: string
+            - type: integer
           example: "2025"
         index:
           type: integer
-          description: Zero-based index of the entity to scan.
+          minimum: 0
+          description: Zero-based index within the variable's entity population before the scan.
           default: 0
         min:
           type: number

@@ -128,13 +128,14 @@ def test_calculate_documents_all_supported_countries():
     assert set(country_parameter["schema"]["enum"]) == set(COUNTRIES)
 
 
+@pytest.mark.parametrize("period", ["year:2024", 2024])
 @pytest.mark.parametrize(
     "count,nested", [(2, False), (2.0, True), ("2", False)]
 )
-def test_calculate_scan_matches_openapi_schema(client, count, nested):
+def test_calculate_scan_matches_openapi_schema(client, count, nested, period):
     axis = {
         "name": "age",
-        "period": "year:2024",
+        "period": period,
         "min": 30,
         "max": 31,
         "count": count,

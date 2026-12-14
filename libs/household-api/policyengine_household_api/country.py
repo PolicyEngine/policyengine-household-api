@@ -15,6 +15,10 @@ from policyengine_core.parameters import get_parameter
 from policyengine_core.model_api import Enum
 from policyengine_core.periods import ETERNITY, MONTH, YEAR, instant
 from policyengine_core.periods import period as parse_period
+from policyengine_core.simulations import (
+    SimulationBuilder,
+    transform_to_strict_syntax,
+)
 from policyengine_core.tools import eval_expression
 from policyengine_core.variables import QuantityType
 import copy
@@ -37,8 +41,8 @@ class CalculationInputError(ValueError):
 # distinguishes year vs. month, so we wrap that parser here.
 
 
-def _parsed_period(period_key: str):
-    """Return a Period for a string key, or None if it doesn't parse.
+def _parsed_period(period_key: str | int):
+    """Return a Period for a string key or integer year, or None on failure.
 
     Wrapping policyengine-core's parser keeps the rest of this module free
     of regex and gives one place to handle malformed keys (e.g. ``"2026-15"``).
@@ -147,23 +151,20 @@ def validate_numeric_input_strings(household: dict, system) -> None:
                 f"{slot.variable_name}.{period_key}"
             )
             try:
-                number = float(value)
-            except ValueError:
-                # Core also accepts numeric expressions in string inputs.
-                try:
-                    number = float(eval_expression(value))
-                except (
-                    ArithmeticError,
-                    AttributeError,
-                    LookupError,
-                    NotImplementedError,
-                    SyntaxError,
-                    TypeError,
-                    ValueError,
-                ) as error:
-                    raise CalculationInputError(
-                        f"Invalid numeric expression for `{location}`."
-                    ) from error
+                # Core evaluates even numeric-looking strings such as "0012".
+                number = float(eval_expression(value))
+            except (
+                ArithmeticError,
+                AttributeError,
+                LookupError,
+                NotImplementedError,
+                SyntaxError,
+                TypeError,
+                ValueError,
+            ) as error:
+                raise CalculationInputError(
+                    f"Invalid numeric expression for `{location}`."
+                ) from error
             if not math.isfinite(number):
                 raise CalculationInputError(
                     f"`{location}` must be a finite number."
@@ -199,12 +200,15 @@ def validate_period_keys(household: dict, system) -> None:
         for period_key, value in slot.period_map.items():
             parsed = _parsed_period(period_key)
             if parsed is None or parsed.size < 1:
+                duration = (
+                    "" if parsed is None else " with a positive duration"
+                )
                 raise ValueError(
                     f"Invalid period key `{period_key}` for "
                     f"`{slot.variable_name}` on "
                     f"`{slot.entity_plural}/{slot.entity_id}`. "
                     f'Expected a year (e.g. "2026") or a month '
-                    f'(e.g. "2026-01") with a positive duration.'
+                    f'(e.g. "2026-01"){duration}.'
                 )
             if value is None and not _can_calculate_period(
                 parsed, slot.variable
@@ -619,40 +623,51 @@ MAX_AXES_ENTRIES = 10
 MAX_AXES_COUNT = 100
 MAX_AXES_POINTS = MAX_AXES_COUNT**2
 
+# Submitted dimension path -> submitted axis path -> axis specification.
+AxisDimensions = dict[str, dict[str, dict]]
 
-def axis_dimensions(household: dict) -> list[list[dict]]:
-    """Check structure and names before the deprecation filter looks them up."""
+
+def axis_dimensions(household: dict, *, exclude=()) -> AxisDimensions:
+    """Keep the submitted dimension and axis paths when skipping removed names."""
     axes = household.get("axes")
     if axes is None:
-        return []
+        return {}
     if not isinstance(axes, list):
         raise CalculationInputError("'axes' must be a list")
 
-    dimensions = []
+    dimensions = {}
     for i, entry in enumerate(axes):
         # Axes in one list vary in parallel. Separate dimensions cross.
+        dimension_path = f"axes[{i}]"
         dimension = entry if isinstance(entry, list) else [entry]
         if not dimension:
             raise CalculationInputError(
-                f"'axes[{i}]' must contain at least one axis"
+                f"'{dimension_path}' must contain at least one axis"
             )
-        for axis in dimension:
+        retained = {}
+        for j, axis in enumerate(dimension):
+            path = dimension_path
+            if isinstance(entry, list):
+                path += f"[{j}]"
             if not isinstance(axis, dict):
                 raise CalculationInputError(
-                    f"'axes[{i}]' must be an object or list of objects"
+                    f"'{path}' must be an object or list of objects"
                 )
             name = axis.get("name")
             if not isinstance(name, str) or not name:
                 raise CalculationInputError(
-                    f"'axes[{i}].name' must be a non-empty string"
+                    f"'{path}.name' must be a non-empty string"
                 )
-        dimensions.append(dimension)
+            if name not in exclude:
+                retained[path] = axis
+        if retained:
+            dimensions[dimension_path] = retained
     return dimensions
 
 
-def _validate_axis_count(axis: dict, index: int) -> int:
+def _validate_axis_count(axis: dict, path: str) -> int:
     count = axis.get("count")
-    field = f"'axes[{index}].count'"
+    field = f"'{path}.count'"
     if count is None:
         raise CalculationInputError(f"{field} is required")
     if not (
@@ -672,7 +687,7 @@ def _validate_axis_count(axis: dict, index: int) -> int:
     return count_int
 
 
-def _axis_counts(dimensions: list[list[dict]]) -> list[int]:
+def _axis_counts(dimensions: AxisDimensions) -> dict[str, int]:
     """Bound the scan grid using one count per retained dimension."""
     if len(dimensions) > MAX_AXES_ENTRIES:
         raise CalculationInputError(
@@ -680,16 +695,19 @@ def _axis_counts(dimensions: list[list[dict]]) -> list[int]:
             f"got {len(dimensions)}"
         )
 
-    counts = []
-    for i, dimension in enumerate(dimensions):
-        parallel_counts = {_validate_axis_count(axis, i) for axis in dimension}
+    counts = {}
+    for dimension_path, dimension in dimensions.items():
+        parallel_counts = {
+            _validate_axis_count(axis, path)
+            for path, axis in dimension.items()
+        }
         if len(parallel_counts) != 1:
             raise CalculationInputError(
-                f"Parallel axes in 'axes[{i}]' must have the same count"
+                f"Parallel axes in '{dimension_path}' must have the same count"
             )
-        counts.append(parallel_counts.pop())
+        counts[dimension_path] = parallel_counts.pop()
 
-    scan_points = math.prod(counts)
+    scan_points = math.prod(counts.values())
     if scan_points > MAX_AXES_POINTS:
         raise CalculationInputError(
             f"'axes' may generate at most {MAX_AXES_POINTS} scan points; "
@@ -699,7 +717,25 @@ def _axis_counts(dimensions: list[list[dict]]) -> list[int]:
     return counts
 
 
-def _normalize_axis(axis: dict, count: int, path: str) -> dict:
+def _axis_entity_count(household: dict, system, entity) -> int:
+    """Mirror SimulationBuilder's population size before expand_axes()."""
+    people = household.get(system.person_entity.plural, {})
+    if entity.is_person:
+        return len(people)
+    groups = household.get(entity.plural)
+    if groups is None:
+        return 1  # Core puts everyone in one default group.
+
+    # With explicit groups, Core adds a group for each unassigned person.
+    unassigned = set(map(str, people))
+    for group in groups.values():
+        for role in entity.roles:
+            members = group.get(role.plural or role.key, [])
+            unassigned.difference_update(transform_to_strict_syntax(members))
+    return len(groups) + len(unassigned)
+
+
+def _normalize_axis(axis: dict, count: int, path: str, variable) -> dict:
     for bound in ("min", "max"):
         value = axis.get(bound)
         if not _is_numeric(value) or not is_finite_number(value):
@@ -713,27 +749,42 @@ def _normalize_axis(axis: dict, count: int, path: str) -> dict:
     spec = dict(axis, count=count)
     if "period" in axis:
         parsed = _parsed_period(axis["period"])
-        if parsed is None or isinstance(axis["period"], bool):
+        if (
+            parsed is None
+            or isinstance(axis["period"], bool)
+            or parsed.size < 1
+            or not _can_calculate_period(parsed, variable)
+        ):
             raise CalculationInputError(f"Invalid period for '{path}.period'")
         spec["period"] = str(parsed)
     return spec
 
 
 def normalize_axes(
-    household: dict, system, default_period=None
+    household: dict,
+    system,
+    default_period=None,
+    *,
+    dimensions: AxisDimensions | None = None,
 ) -> list[list[dict]]:
     """Validate retained axes and build Core's nested copy for all callers."""
-    dimensions = axis_dimensions(household)
+    if dimensions is None:
+        dimensions = axis_dimensions(household)
+    if not dimensions:
+        return []
     counts = _axis_counts(dimensions)
+    builder = SimulationBuilder()
+    situation = builder.explicit_singular_entities(system, household)
+    situation = system.preprocess_situation(
+        copy.deepcopy(situation), default_period
+    )
+    entity_counts = {}
     normalized = []
     targets = set()
-    for i, dimension in enumerate(dimensions):
+    for dimension_path, dimension in dimensions.items():
         parallel = []
         entity = None
-        for j, axis in enumerate(dimension):
-            path = f"axes[{i}]"
-            if isinstance(household["axes"][i], list):
-                path += f"[{j}]"
+        for path, axis in dimension.items():
             name = axis["name"]
             variable = system.variables.get(name)
             if variable is None:
@@ -743,12 +794,24 @@ def normalize_axes(
             # Core uses the first axis's entity count as the stride for all.
             if entity is not None and variable.entity.key != entity:
                 raise CalculationInputError(
-                    f"Parallel axes in 'axes[{i}]' must have the same entity type"
+                    f"Parallel axes in '{dimension_path}' must have "
+                    "the same entity type"
                 )
             entity = variable.entity.key
-            spec = _normalize_axis(axis, counts[i], path)
+            spec = _normalize_axis(
+                axis, counts[dimension_path], path, variable
+            )
             period = str(spec.get("period", default_period))
             index = spec.get("index", 0)
+            if entity not in entity_counts:
+                entity_counts[entity] = _axis_entity_count(
+                    situation, system, variable.entity
+                )
+            if not 0 <= index < entity_counts[entity]:
+                raise CalculationInputError(
+                    f"'{path}.index' must be at least 0 and less than "
+                    f"{entity_counts[entity]}; got {index}"
+                )
             target = (name, period, index)
             if target in targets:
                 raise CalculationInputError(
@@ -1222,18 +1285,25 @@ class PolicyEngineCountry:
         # plain string arrays.
         return str(result[entity_index])
 
+    @property
+    def default_input_period(self):
+        return getattr(
+            self.country_package.Simulation, "default_input_period", None
+        )
+
     def calculate(
         self,
         household: dict,
         reform: Union[dict, None] = None,
+        *,
+        _normalized_axes: list[list[dict]] | None = None,
     ):
-        axes = normalize_axes(
-            household,
-            self.tax_benefit_system,
-            getattr(
-                self.country_package.Simulation, "default_input_period", None
-            ),
-        )
+        # HTTP validates before policy checks, while direct callers start here.
+        axes = _normalized_axes
+        if axes is None:
+            axes = normalize_axes(
+                household, self.tax_benefit_system, self.default_input_period
+            )
         reform = self._cast_reform_values(reform)
 
         # Hand a normalized copy to the engine so YEAR-keyed inputs on

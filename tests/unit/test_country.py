@@ -352,6 +352,33 @@ def test_calculate_accepts_literal_entity_ids(client, entity_id):
     assert response.json["result"]["people"][entity_id]["age"]["2024"] == 40
 
 
+@pytest.mark.parametrize("route", ["/us/calculate", "/us/calculate_demo"])
+@pytest.mark.parametrize("body", ["[1]", "{"])
+def test_calculate_requires_json_object(client, route, body):
+    response = client.post(route, data=body, content_type="application/json")
+
+    assert response.status_code == 400
+    assert response.json == {
+        "status": "error",
+        "message": "Request body must be a JSON object",
+    }
+
+
+@pytest.mark.parametrize("field", ["household", "policy"])
+@pytest.mark.parametrize("value", [[], None])
+def test_calculate_rejects_non_object_fields(client, field, value):
+    payload = {"household": {"people": {"p": {}}}}
+    payload[field] = value
+
+    response = client.post("/us/calculate", json=payload)
+
+    assert response.status_code == 400
+    assert response.json == {
+        "status": "error",
+        "message": f"'{field}' must be a JSON object",
+    }
+
+
 @pytest.mark.parametrize("with_axes", [False, True])
 def test_calculate_serializes_nonfinite_results(client, with_axes):
     household = {
@@ -558,6 +585,70 @@ def test_calculate_rejects_conflicting_parallel_counts(client):
 
 
 AGE_AXIS = {"name": "age", "period": "2024", "count": 2, "min": 30, "max": 31}
+DEPRECATED_AXIS = dict(AGE_AXIS, name="medical_out_of_pocket_expenses")
+
+
+@pytest.mark.parametrize("second_person", [False, True])
+def test_calculate_checks_index_before_expanding_axes(client, second_person):
+    household = {
+        "people": {"p": {"age": {"2024": None}}},
+        "axes": [AGE_AXIS, dict(AGE_AXIS, index=1, count=1, min=40, max=40)],
+    }
+    if second_person:
+        household["people"]["q"] = {"age": {"2024": None}}
+
+    response = client.post("/us/calculate", json={"household": household})
+
+    if second_person:
+        assert response.status_code == 200
+        people = response.json["result"]["people"]
+        assert people["p"]["age"]["2024"] == [30, 31]
+        assert people["q"]["age"]["2024"] == [40, 40]
+    else:
+        assert response.status_code == 400
+        assert response.json["status"] == "error"
+        assert "'axes[1].index'" in response.json["message"]
+
+
+def test_calculate_reports_original_nested_axis_index(client):
+    household = {
+        "people": {"p": {"age": {"2024": None}}},
+        "axes": [DEPRECATED_AXIS, [DEPRECATED_AXIS, dict(AGE_AXIS, index=-1)]],
+    }
+
+    response = client.post("/us/calculate", json={"household": household})
+
+    assert response.status_code == 400
+    assert response.json["status"] == "error"
+    assert "'axes[1][1].index'" in response.json["message"]
+
+
+@pytest.mark.parametrize(
+    "axes,policy,field",
+    [
+        ([DEPRECATED_AXIS, dict(AGE_AXIS, count=101)], {}, "axes[1].count"),
+        (
+            [DEPRECATED_AXIS, [DEPRECATED_AXIS, dict(AGE_AXIS, count=101)]],
+            {},
+            "axes[1][1].count",
+        ),
+        ([dict(AGE_AXIS, count=101)], [], "axes[0].count"),
+    ],
+)
+def test_calculate_reports_original_count_before_policy_errors(
+    client, axes, policy, field
+):
+    household = {"people": {"p": {"age": {"2024": None}}}, "axes": axes}
+
+    response = client.post(
+        "/us/calculate", json={"household": household, "policy": policy}
+    )
+
+    assert response.status_code == 400
+    assert response.json == {
+        "status": "error",
+        "message": f"'{field}' must be between 1 and 100; got 101",
+    }
 
 
 def test_calculate_rejects_parallel_axes_on_different_entities(client):
@@ -640,18 +731,21 @@ def test_calculate_normalizes_only_the_engine_axis_period(
         assert result["people"]["q"]["age"]["2024"] == 50
 
 
-@pytest.mark.parametrize("period", ["not-a-period", None])
-def test_calculate_rejects_invalid_axis_period(client, period):
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("period", ["not-a-period", None, "ETERNITY"])
+def test_calculate_rejects_invalid_axis_period(client, period, nested):
+    axis = dict(AGE_AXIS, period=period)
     household = {
         "people": {"p": {"age": {"2024": None}}},
-        "axes": [[dict(AGE_AXIS, period=period)]],
+        "axes": [[axis]] if nested else [axis],
     }
 
     response = client.post("/us/calculate", json={"household": household})
 
     assert response.status_code == 400
     assert response.json["status"] == "error"
-    assert "axes[0][0].period" in response.json["message"]
+    path = "axes[0][0]" if nested else "axes[0]"
+    assert f"'{path}.period'" in response.json["message"]
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -731,6 +825,22 @@ def test_calculate_allows_monthly_output_for_annual_variable(client):
     )
 
 
+def test_calculate_reports_malformed_period_key(client):
+    response = client.post(
+        "/us/calculate",
+        json={"household": {"people": {"p": {"age": {"bogus": None}}}}},
+    )
+
+    assert response.status_code == 400
+    assert response.json == {
+        "status": "error",
+        "message": (
+            "Invalid period key `bogus` for `age` on `people/p`. "
+            'Expected a year (e.g. "2026") or a month (e.g. "2026-01").'
+        ),
+    }
+
+
 @pytest.mark.parametrize("size", [0, -1])
 def test_calculate_rejects_nonpositive_period_size(client, size):
     period = f"year:2024:{size}"
@@ -740,8 +850,14 @@ def test_calculate_rejects_nonpositive_period_size(client, size):
     )
 
     assert response.status_code == 400
-    assert response.json["status"] == "error"
-    assert f"Invalid period key `{period}`" in response.json["message"]
+    assert response.json == {
+        "status": "error",
+        "message": (
+            f"Invalid period key `{period}` for `monthly_age` on `people/p`. "
+            'Expected a year (e.g. "2026") or a month (e.g. "2026-01") '
+            "with a positive duration."
+        ),
+    }
 
 
 def test_calculate_reports_a_missing_prerequisite(client):
@@ -840,13 +956,14 @@ def test_calculate_reports_unexpected_result_errors(
     assert "Unexpected calculation failure" in response.json["message"]
 
 
-def test_calculate_rejects_invalid_numeric_expression(client):
+@pytest.mark.parametrize("value", ["sum(1, axis=3)", "0012"])
+def test_calculate_rejects_invalid_numeric_expression(client, value):
     household = {
         "people": {"p": {}},
         "spm_units": {
             "s": {
                 "members": ["p"],
-                "snap_earned_income": {"2026-01": "sum(1, axis=3)"},
+                "snap_earned_income": {"2026-01": value},
             }
         },
     }
@@ -854,11 +971,31 @@ def test_calculate_rejects_invalid_numeric_expression(client):
     response = client.post("/us/calculate", json={"household": household})
 
     assert response.status_code == 400
-    assert response.json["status"] == "error"
-    assert (
-        "household.spm_units.s.snap_earned_income.2026-01"
-        in response.json["message"]
-    )
+    assert response.json == {
+        "status": "error",
+        "message": (
+            "Invalid numeric expression for "
+            "`household.spm_units.s.snap_earned_income.2026-01`."
+        ),
+    }
+
+
+@pytest.mark.parametrize("value", ["12", "12.5", "-3"])
+def test_calculate_accepts_numeric_strings(client, value):
+    household = {
+        "people": {"p": {}},
+        "spm_units": {
+            "s": {
+                "members": ["p"],
+                "snap_earned_income": {"2026-01": value},
+            }
+        },
+    }
+
+    response = client.post("/us/calculate", json={"household": household})
+
+    assert response.status_code == 200
+    assert response.json["result"] == household
 
 
 def test_calculate_reports_unexpected_validation_errors(client, monkeypatch):

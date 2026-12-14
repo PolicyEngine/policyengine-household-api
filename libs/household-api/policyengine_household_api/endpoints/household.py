@@ -12,6 +12,7 @@ from policyengine_household_api.country import (
     axis_dimensions,
     detect_period_warnings,
     is_finite_number,
+    normalize_axes,
     validate_numeric_input_strings,
     validate_period_budgets,
     validate_period_keys,
@@ -24,6 +25,7 @@ from policyengine_household_common.models.household import (
 )
 from policyengine_household_common.observability.segments import SegmentName
 from policyengine_household_common.deprecated_inputs import (
+    DEPRECATED_VARIABLES,
     drop_deprecated_inputs,
 )
 from policyengine_household_api.utils.variable_validation import (
@@ -94,11 +96,6 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
 
     set_attribute("country_id", country_id)
 
-    with segment(SegmentName.REQUEST_PARSE):
-        payload = request.json or {}
-        household_json = payload.get("household", {})
-        policy_json = payload.get("policy", {})
-
     country = COUNTRIES.get(country_id)
     set_attribute(
         "model_version",
@@ -106,6 +103,14 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
     )
 
     try:
+        with segment(SegmentName.REQUEST_PARSE):
+            payload = request.get_json(silent=True)
+            if not isinstance(payload, dict):
+                raise CalculationInputError(
+                    "Request body must be a JSON object"
+                )
+            household_json = payload.get("household", {})
+            policy_json = payload.get("policy", {})
         return _calculate(country, household_json, policy_json)
     except CalculationInputError as e:
         record_error(e, handled=True, status_code=400, include_stack=False)
@@ -130,8 +135,10 @@ def _calculate(
     with segment(SegmentName.PAYLOAD_VALIDATION):
         _validate_household_payload(country.country_id, household_json)
         _validate_finite_numbers(household_json, ["household"])
-        # Check shape now. calculate() validates the axes that survive filtering.
-        axis_dimensions(household_json)
+        # Save the submitted paths before the deprecation filter compacts axes.
+        dimensions = axis_dimensions(
+            household_json, exclude=DEPRECATED_VARIABLES
+        )
         validate_numeric_input_strings(
             household_json, country.tax_benefit_system
         )
@@ -197,6 +204,14 @@ def _calculate(
     # calculate() itself re-validates via _cast_reform_values, so callers that
     # bypass this endpoint get the same guard.
     with segment(SegmentName.PAYLOAD_VALIDATION):
+        axes = normalize_axes(
+            household_json,
+            country.tax_benefit_system,
+            country.default_input_period,
+            dimensions=dimensions,
+        )
+        if policy_json is None:
+            raise CalculationInputError("'policy' must be a JSON object")
         try:
             validate_policy_periods(policy_json)
         except ValueError as e:
@@ -204,7 +219,9 @@ def _calculate(
         _validate_finite_numbers(policy_json, ["policy"])
 
     with segment(SegmentName.CALCULATION):
-        result = country.calculate(household_json, policy_json)
+        result = country.calculate(
+            household_json, policy_json, _normalized_axes=axes
+        )
     response_body = {
         "status": "ok",
         "message": None,

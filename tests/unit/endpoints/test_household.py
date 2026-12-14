@@ -564,7 +564,7 @@ class TestAxesValidation:
                         ]
                     ]
                 },
-                "'axes[0].count' is required",
+                "'axes[0][1].count' is required",
             ),
             (
                 {
@@ -591,6 +591,7 @@ class TestAxesValidation:
             {},
             {"axes": []},
             {
+                "people": {"p": {}},
                 "axes": [
                     {
                         "name": "employment_income",
@@ -598,9 +599,10 @@ class TestAxesValidation:
                         "min": 0,
                         "max": 100,
                     }
-                ]
+                ],
             },
             {
+                "people": {"p": {}},
                 "axes": [
                     [
                         {
@@ -611,12 +613,39 @@ class TestAxesValidation:
                         },
                         {"name": "age", "count": 2.0, "min": 30, "max": 31},
                     ]
-                ]
+                ],
             },
         ],
     )
     def test__given_valid_axes__does_not_raise(self, household):
         normalize_axes(household, COUNTRIES["us"].tax_benefit_system)
+
+    @pytest.mark.parametrize(
+        "tax_units,count",
+        [
+            (None, 1),
+            ({"unit": {"members": ["p", "q"]}}, 1),
+            ({"unit": {"members": ["p"]}}, 2),
+        ],
+    )
+    def test_axis_index_uses_group_population(self, tax_units, count):
+        axis = {
+            "name": "adjusted_gross_income",
+            "period": "2024",
+            "count": 2,
+            "min": 100,
+            "max": 200,
+            "index": count - 1,
+        }
+        household = {"people": {"p": {}, "q": {}}, "axes": [axis]}
+        if tax_units is not None:
+            household["tax_units"] = tax_units
+        system = COUNTRIES["us"].tax_benefit_system
+
+        assert normalize_axes(household, system) == [[axis]]
+        axis["index"] = count
+        with pytest.raises(ValueError, match=r"'axes\[0\]\.index'"):
+            normalize_axes(household, system)
 
 
 class TestPolicyPeriodValidation:
