@@ -21,7 +21,7 @@ dependencies = [
 [project.optional-dependencies]
 auth = [
     "Authlib>=1.7.1",
-    "joserfc>=1.6.8",
+    "joserfc>=1.7.2",
 ]
 
 [build-system]

@@ -1,10 +1,11 @@
 """Unit tests for auth/validation.py (JWKS lazy-fetch)."""
 
 from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 import json
 from threading import Barrier, Event
 import time
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import jwt
@@ -255,6 +256,49 @@ class TestAuth0JWTBearerTokenValidator:
         assert claims["sub"] == "client-id"
         assert mock_fetch.call_count == 2
 
+    def test_authenticated_client_id_after_key_rotation(self, monkeypatch):
+        now = 1_000
+        monkeypatch.setattr(validation.time, "monotonic", lambda: now)
+        old_key = _private_key()
+        new_key = _private_key()
+        fetch = Mock(
+            side_effect=(
+                _key_set_for_key(old_key, "old-key"),
+                _key_set_for_key(new_key, "new-key"),
+            )
+        )
+        monkeypatch.setattr(validation, "_fetch_jwks_uncached", fetch)
+        validator = validation.Auth0JWTBearerTokenValidator(
+            "rotates.example", "audience"
+        )
+        claims = {
+            "iss": "https://rotates.example/",
+            "aud": "audience",
+            "exp": int(time.time()) + 300,
+            "sub": "client-a@clients",
+        }
+        rotated_token = _signed_token(new_key, claims, key_id="new-key")
+        unknown_token = _signed_token(old_key, claims, key_id="unknown-key")
+        fetch.assert_called_once_with(claims["iss"])
+
+        now += validation.JWKS_RETRY_INTERVAL_SECONDS
+        assert (
+            validation.authenticated_auth0_client_id(
+                f"Bearer {rotated_token}", validator
+            )
+            == "client-a"
+        )
+        assert fetch.call_count == 2
+
+        now += 1
+        assert (
+            validation.authenticated_auth0_client_id(
+                f"Bearer {unknown_token}", validator
+            )
+            is None
+        )
+        assert fetch.call_count == 2
+
     def test__given_repeated_unknown_key_id__jwks_refresh_is_throttled(self):
         """Unknown key IDs must not enable unbounded JWKS fetches."""
         trusted_private_key = _private_key()
@@ -397,6 +441,37 @@ class TestAuth0JWTBearerTokenValidator:
                 parsed_claims, [ANALYTICS_READ_SCOPE], None
             )
 
+    def test_authenticated_auth0_client_id_rejects_expired_token(
+        self, monkeypatch
+    ):
+        now = 1_000
+        monkeypatch.setattr(validation.time, "time", lambda: now)
+        monkeypatch.setattr(validation.time, "monotonic", lambda: now)
+        private_key = _private_key()
+        fetch = Mock(return_value=_key_set_for_key(private_key, "test-key"))
+        monkeypatch.setattr(validation, "_fetch_jwks_uncached", fetch)
+        validator = validation.Auth0JWTBearerTokenValidator(
+            "tenant.example", "audience"
+        )
+        token = _signed_token(
+            private_key,
+            {
+                "iss": "https://tenant.example/",
+                "aud": "audience",
+                "exp": now - 1,
+                "sub": "client-a@clients",
+            },
+        )
+
+        # Within the decoding leeway, expiration is enforced by validate_token.
+        assert validator.authenticate_token(token) is not None
+        assert (
+            validation.authenticated_auth0_client_id(
+                f"Bearer {token}", validator
+            )
+            is None
+        )
+
     def test__given_jwt_signed_by_wrong_key__validate_token_rejects(self):
         trusted_key = _private_key()
         untrusted_key = _private_key()
@@ -456,23 +531,27 @@ class TestAuth0JWTBearerTokenValidator:
             validator.validate_token(claims, [ANALYTICS_READ_SCOPE], None)
 
 
-@pytest.mark.parametrize(
-    ("claims", "expected"),
-    [
-        ({"client_id": "client-a"}, "client-a"),
-        ({"azp": "client-a"}, "client-a"),
-        (
-            {"client_id": "client-a", "azp": "client-a"},
-            "client-a",
-        ),
-        ({"sub": "client-a@clients"}, "client-a"),
-        (
-            {"client_id": "client-a", "sub": "client-a@clients"},
-            "client-a",
-        ),
-        ({"azp": "client-a", "sub": "auth0|person-1"}, "client-a"),
-    ],
-)
+_SUPPORTED_CLIENT_CLAIMS = [
+    ({"client_id": "client-a"}, "client-a"),
+    ({"azp": "client-a"}, "client-a"),
+    ({"client_id": "client-a", "azp": "client-a"}, "client-a"),
+    ({"sub": "client-a@clients"}, "client-a"),
+    ({"client_id": "client-a", "sub": "client-a@clients"}, "client-a"),
+    ({"azp": "client-a", "sub": "auth0|person-1"}, "client-a"),
+]
+_REJECTED_CLIENT_CLAIMS = [
+    {},
+    {"sub": "auth0|person-1"},
+    {"sub": "@clients"},
+    {"client_id": "client-a", "azp": "client-b"},
+    {"client_id": "client-a", "sub": "client-b@clients"},
+    {"client_id": 123},
+    {"client_id": "client-a", "azp": ["client-a"]},
+    {"sub": ["client-a@clients"]},
+]
+
+
+@pytest.mark.parametrize(("claims", "expected"), _SUPPORTED_CLIENT_CLAIMS)
 def test_auth0_client_id_from_claims_accepts_supported_claims(
     claims,
     expected,
@@ -480,23 +559,65 @@ def test_auth0_client_id_from_claims_accepts_supported_claims(
     assert validation.auth0_client_id_from_claims(claims) == expected
 
 
-@pytest.mark.parametrize(
-    "claims",
-    [
-        {},
-        {"sub": "auth0|person-1"},
-        {"sub": "@clients"},
-        {"client_id": "client-a", "azp": "client-b"},
-        {"client_id": "client-a", "sub": "client-b@clients"},
-        {"client_id": 123},
-        {"client_id": "client-a", "azp": ["client-a"]},
-        {"sub": ["client-a@clients"]},
-    ],
-)
+@pytest.mark.parametrize("claims", _REJECTED_CLIENT_CLAIMS)
 def test_auth0_client_id_from_claims_rejects_ambiguous_or_human_claims(
     claims,
 ):
     assert validation.auth0_client_id_from_claims(claims) is None
+
+
+def _remaining_client_claim_cases():
+    already_tested = [claims for claims, _ in _SUPPORTED_CLIENT_CLAIMS]
+    already_tested.extend(_REJECTED_CLIENT_CLAIMS)
+    client_ids = ("client-a", "client-b")
+    # Each row pairs the raw subject with its contribution to the client ID.
+    subjects = (
+        (None, None),
+        ("", ""),
+        (["client-a@clients"], ["client-a@clients"]),
+        ("client-a@clients", "client-a"),
+        ("client-b@clients", "client-b"),
+        ("auth0|person-1", None),
+    )
+    for client_id, azp, (subject, subject_client_id) in product(
+        (None, "", 123, *client_ids),
+        (None, "", ["client-a"], *client_ids),
+        subjects,
+    ):
+        claims = {
+            name: value
+            for name, value in zip(
+                ("client_id", "azp", "sub"),
+                (client_id, azp, subject),
+                strict=True,
+            )
+            if value is not None
+        }
+        if claims in already_tested:
+            continue
+
+        identities = [
+            value
+            for value in (client_id, azp, subject_client_id)
+            if value is not None
+        ]
+        expected = next(
+            (
+                candidate
+                for candidate in client_ids
+                if identities
+                and all(value == candidate for value in identities)
+            ),
+            None,
+        )
+        yield claims, expected
+
+
+@pytest.mark.parametrize(
+    ("claims", "expected"), list(_remaining_client_claim_cases())
+)
+def test_auth0_client_id_from_claims_matrix(claims, expected):
+    assert validation.auth0_client_id_from_claims(claims) == expected
 
 
 def test_authenticated_auth0_client_id_validates_jwt_before_extraction():

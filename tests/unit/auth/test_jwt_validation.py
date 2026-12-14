@@ -15,7 +15,13 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.backends import default_backend
 from authlib.jose import jwt as authlib_jwt
 from authlib.oauth2.rfc7523 import JWTBearerTokenValidator
-from joserfc.jwk import KeySet
+from joserfc.jwk import KeySet, RSAKey
+
+from policyengine_household_common import auth
+from policyengine_household_common.auth import (
+    _key_set_contains_key_id,
+    _token_key_id,
+)
 
 
 def _int_to_base64url(n: int) -> str:
@@ -116,3 +122,83 @@ class TestJWTBearerTokenValidation:
         keyset = KeySet.import_key_set(jwks)
         # Must not raise
         JWTBearerTokenValidator(keyset)
+
+
+@pytest.mark.parametrize("tail", [".payload", ".payload.sig.extra"])
+def test_token_key_id_rejects_wrong_segment_count(tail):
+    assert _token_key_id(f"eyJraWQiOiJhYiJ9{tail}") is None
+
+
+@pytest.mark.parametrize(
+    "encoded_header",
+    [
+        "A",
+        "eyJraWQiOiJhYiJ9!",
+        "eyJraWQiOiI/In0",
+        "eyJraWQiOiJrIn0=",
+        "eyJraWQiOiJrIn1",
+        "eyJraWQiOiJhYmMifR",
+    ],
+    ids=[
+        "invalid-length",
+        "invalid-character",
+        "non-url-safe-alphabet",
+        "padded-header",
+        "nonzero-two-unused-bits",
+        "nonzero-four-unused-bits",
+    ],
+)
+def test_token_key_id_rejects_bad_base64(encoded_header):
+    assert _token_key_id(f"{encoded_header}.payload.signature") is None
+
+
+def test_token_key_id_accepts_unpadded_base64url():
+    header = b'{"alg":"RS256","kid":"a~aa?"}'
+    encoded_header = base64.urlsafe_b64encode(header).rstrip(b"=").decode()
+
+    assert "-" in encoded_header and "_" in encoded_header
+    assert _token_key_id(f"{encoded_header}.payload.signature") == "a~aa?"
+
+
+@pytest.mark.parametrize(
+    "header",
+    [b"not json", b"[]", b'{"kid":123}', b'{"kid":""}', b"[" * 65_536],
+    ids=["non-json", "non-object", "non-string-kid", "empty-kid", "long"],
+)
+def test_token_key_id_rejects_malformed_header(header):
+    encoded_header = base64.urlsafe_b64encode(header).rstrip(b"=").decode()
+    assert _token_key_id(f"{encoded_header}.payload.signature") is None
+
+
+def test_token_key_id_handles_json_recursion_error(monkeypatch):
+    def raise_recursion_error(_header):
+        raise RecursionError("header nesting limit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(auth.json, "loads", raise_recursion_error)
+        key_id = _token_key_id("eyJraWQiOiJrIn0.payload.signature")
+
+    assert key_id is None
+
+
+@pytest.mark.parametrize(
+    ("key_set", "expected"),
+    [(KeySet([]), False), (object(), True)],
+    ids=["empty-key-set", "non-key-set"],
+)
+def test_key_set_contains_key_id_handles_empty_or_non_key_set(
+    key_set, expected
+):
+    assert _key_set_contains_key_id(key_set, "test-key-1") is expected
+
+
+def test_key_set_contains_key_id_ignores_key_without_kid(rsa_keypair):
+    _, jwks = rsa_keypair
+    public_jwk = jwks["keys"][0].copy()
+    del public_jwk["kid"]
+    key_set = KeySet([])
+    # The KeySet constructor fills in missing key IDs with thumbprints.
+    key_set.keys.append(RSAKey.import_key(public_jwk))
+
+    assert key_set.keys[0].kid is None
+    assert not _key_set_contains_key_id(key_set, "test-key-1")
