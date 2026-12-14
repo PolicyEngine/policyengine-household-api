@@ -1,4 +1,5 @@
 import concurrent.futures
+import http.client
 import json
 import sys
 import threading
@@ -26,9 +27,13 @@ from policyengine_household_failover.cloud_run_gateway import (
     probe_modal_worker,
     warm_cloud_run_worker,
 )
+from policyengine_household_common.cloud_run_responses import (
+    STREAMED_RESPONSE_THRESHOLD_BYTES,
+)
 from policyengine_household_common.dispatch_codec import (
     encode_dispatch_response,
 )
+from policyengine_household_common.gateway import response_from_worker_result
 from policyengine_household_common.routing_metadata import (
     MODAL_ROUTING_PAYLOAD_KEY,
 )
@@ -141,6 +146,35 @@ def _client(
 
 def _canary_failure():
     raise ModalBackendUnavailable("modal canary failed")
+
+
+@pytest.fixture
+def fake_fallback_worker_reply(monkeypatch):
+    """Replace the gateway's HTTP call to the fallback worker with a fake.
+
+    ``read`` receives the byte count the gateway asks for (``None`` for the
+    whole reply) and returns the reply bytes, or raises.
+    """
+
+    def install(read):
+        class FakeReply:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def read(self, amount=None):
+                return read(amount)
+
+        monkeypatch.setenv("HOUSEHOLD_FAILOVER_DISABLE_CLOUD_RUN_AUTH", "1")
+        monkeypatch.setattr(
+            "policyengine_household_failover.cloud_run_gateway."
+            "urllib_request.urlopen",
+            lambda request, timeout: FakeReply(),
+        )
+
+    return install
 
 
 def test_gateway_routes_to_modal_when_health_probe_succeeds():
@@ -623,6 +657,102 @@ def test_forced_cloud_run_app_level_500_returns_response(monkeypatch):
     assert response.headers["X-PolicyEngine-Primary-State"] == "healthy"
 
 
+@pytest.mark.parametrize("forced_backend", ["", "cloud_run"])
+def test_gateway_sends_large_worker_results_without_content_length(
+    monkeypatch, forced_backend
+):
+    monkeypatch.setenv("HOUSEHOLD_FAILOVER_FORCE_BACKEND", forced_backend)
+    worker_body = b"x" * (STREAMED_RESPONSE_THRESHOLD_BYTES + 1)
+
+    def large_worker_response(*_args):
+        return response_from_worker_result(
+            {
+                "status_code": 200,
+                "body": worker_body,
+                "headers": [("Content-Type", "application/json")],
+            }
+        )
+
+    client = _client(
+        modal_request=large_worker_response,
+        fallback_request=large_worker_response,
+    )
+
+    response = client.post("/us/calculate", json={"household": {}})
+
+    assert response.status_code == 200
+    assert "Content-Length" not in response.headers
+    assert response.headers["X-PolicyEngine-Backend"] == (
+        forced_backend or "modal"
+    )
+    assert response.get_data() == worker_body
+
+
+def _fallback_dispatch_reply(body):
+    return json.dumps(
+        encode_dispatch_response(
+            {
+                "status_code": 200,
+                "body": body,
+                "headers": [("Content-Type", "application/json")],
+            }
+        )
+    ).encode("utf-8")
+
+
+def _assert_backend_unavailable(response):
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == "10"
+    assert response.get_json()["code"] == "backend_unavailable"
+
+
+@pytest.mark.parametrize(
+    ("limit_below_reply_bytes", "expect_rejected"),
+    [(0, False), (1, True)],
+)
+def test_gateway_refuses_fallback_replies_over_size_limit(
+    monkeypatch,
+    fake_fallback_worker_reply,
+    limit_below_reply_bytes,
+    expect_rejected,
+):
+    reply = _fallback_dispatch_reply(b'{"backend":"cloud_run"}')
+    monkeypatch.setattr(
+        "policyengine_household_failover.cloud_run_gateway."
+        "FALLBACK_WORKER_REPLY_LIMIT_BYTES",
+        len(reply) - limit_below_reply_bytes,
+        raising=False,
+    )
+    fake_fallback_worker_reply(
+        lambda amount: reply if amount is None else reply[:amount]
+    )
+    monkeypatch.setenv("HOUSEHOLD_FAILOVER_FORCE_BACKEND", "cloud_run")
+    client = _client(fallback_request=call_cloud_run_worker)
+
+    response = client.post("/us/calculate", json={"household": {}})
+
+    if expect_rejected:
+        _assert_backend_unavailable(response)
+    else:
+        assert response.status_code == 200
+        assert response.get_json() == {"backend": "cloud_run"}
+
+
+def test_gateway_returns_503_for_incomplete_fallback_reply(
+    monkeypatch, fake_fallback_worker_reply
+):
+    def incomplete_read(_amount):
+        raise http.client.IncompleteRead(b'{"status_code": 200')
+
+    fake_fallback_worker_reply(incomplete_read)
+    monkeypatch.setenv("HOUSEHOLD_FAILOVER_FORCE_BACKEND", "cloud_run")
+    client = _client(fallback_request=call_cloud_run_worker)
+
+    response = client.post("/us/calculate", json={"household": {}})
+
+    _assert_backend_unavailable(response)
+
+
 def test_modal_call_failure_needs_canary_failure_before_fallback():
     status_checks = []
 
@@ -827,7 +957,7 @@ def test_cloud_run_worker_timeout_uses_env(monkeypatch):
         def __exit__(self, *_args):
             return None
 
-        def read(self):
+        def read(self, amount=None):
             return json.dumps(
                 encode_dispatch_response(
                     {
@@ -875,7 +1005,7 @@ def test_cloud_run_worker_returns_dispatched_500_response(monkeypatch):
         def __exit__(self, *_args):
             return None
 
-        def read(self):
+        def read(self, amount=None):
             return json.dumps(
                 encode_dispatch_response(
                     {
