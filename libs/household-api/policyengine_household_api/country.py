@@ -662,6 +662,7 @@ def axis_dimensions(household: dict, *, exclude=()) -> AxisDimensions:
                 retained[path] = axis
         if retained:
             dimensions[dimension_path] = retained
+    _normalize_axis_counts(dimensions)
     return dimensions
 
 
@@ -673,7 +674,11 @@ def _validate_axis_count(axis: dict, path: str) -> int:
     if not (
         type(count) is int
         or (isinstance(count, float) and count.is_integer())
-        or (isinstance(count, str) and count.isascii() and count.isdigit())
+        or (
+            isinstance(count, str)
+            and count.isascii()
+            and count.lstrip("+-").isdigit()
+        )
     ):
         raise CalculationInputError(f"{field} must be an integer")
     try:
@@ -684,37 +689,38 @@ def _validate_axis_count(axis: dict, path: str) -> int:
         raise CalculationInputError(
             f"{field} must be between 1 and {MAX_AXES_COUNT}; got {count_int}"
         )
+    # Preserve the range error for signed counts without accepting "+2".
+    if isinstance(count, str) and count.startswith("+"):
+        raise CalculationInputError(f"{field} must be an integer")
     return count_int
 
 
-def _axis_counts(dimensions: AxisDimensions) -> dict[str, int]:
-    """Bound the scan grid using one count per retained dimension."""
+def _normalize_axis_counts(dimensions: AxisDimensions) -> None:
+    """Check retained counts early without changing the submitted axes."""
     if len(dimensions) > MAX_AXES_ENTRIES:
         raise CalculationInputError(
             f"'axes' may contain at most {MAX_AXES_ENTRIES} entries; "
             f"got {len(dimensions)}"
         )
 
-    counts = {}
+    scan_points = 1
     for dimension_path, dimension in dimensions.items():
-        parallel_counts = {
-            _validate_axis_count(axis, path)
-            for path, axis in dimension.items()
-        }
+        parallel_counts = set()
+        for path, axis in dimension.items():
+            count = _validate_axis_count(axis, path)
+            dimension[path] = dict(axis, count=count)
+            parallel_counts.add(count)
         if len(parallel_counts) != 1:
             raise CalculationInputError(
                 f"Parallel axes in '{dimension_path}' must have the same count"
             )
-        counts[dimension_path] = parallel_counts.pop()
+        scan_points *= parallel_counts.pop()
 
-    scan_points = math.prod(counts.values())
     if scan_points > MAX_AXES_POINTS:
         raise CalculationInputError(
             f"'axes' may generate at most {MAX_AXES_POINTS} scan points; "
             f"got {scan_points}"
         )
-
-    return counts
 
 
 def _axis_entity_count(household: dict, system, entity) -> int:
@@ -723,19 +729,26 @@ def _axis_entity_count(household: dict, system, entity) -> int:
     if entity.is_person:
         return len(people)
     groups = household.get(entity.plural)
-    if groups is None:
+    if not isinstance(groups, dict):
         return 1  # Core puts everyone in one default group.
 
     # With explicit groups, Core adds a group for each unassigned person.
     unassigned = set(map(str, people))
     for group in groups.values():
+        if not isinstance(group, dict):
+            continue
         for role in entity.roles:
-            members = group.get(role.plural or role.key, [])
-            unassigned.difference_update(transform_to_strict_syntax(members))
+            members = transform_to_strict_syntax(
+                group.get(role.plural or role.key, [])
+            )
+            if isinstance(members, list):
+                unassigned.difference_update(
+                    member for member in members if isinstance(member, str)
+                )
     return len(groups) + len(unassigned)
 
 
-def _normalize_axis(axis: dict, count: int, path: str, variable) -> dict:
+def _normalize_axis(axis: dict, path: str, variable) -> dict:
     for bound in ("min", "max"):
         value = axis.get(bound)
         if not _is_numeric(value) or not is_finite_number(value):
@@ -746,7 +759,7 @@ def _normalize_axis(axis: dict, count: int, path: str, variable) -> dict:
         raise CalculationInputError(f"'{path}.index' must be an integer")
 
     # Core writes the literal period but reads str(period(key)).
-    spec = dict(axis, count=count)
+    spec = dict(axis)
     if "period" in axis:
         parsed = _parsed_period(axis["period"])
         if (
@@ -754,6 +767,7 @@ def _normalize_axis(axis: dict, count: int, path: str, variable) -> dict:
             or isinstance(axis["period"], bool)
             or parsed.size < 1
             or not _can_calculate_period(parsed, variable)
+            or _parsed_period(str(parsed)) is None
         ):
             raise CalculationInputError(f"Invalid period for '{path}.period'")
         spec["period"] = str(parsed)
@@ -772,7 +786,6 @@ def normalize_axes(
         dimensions = axis_dimensions(household)
     if not dimensions:
         return []
-    counts = _axis_counts(dimensions)
     builder = SimulationBuilder()
     situation = builder.explicit_singular_entities(system, household)
     situation = system.preprocess_situation(
@@ -798,9 +811,7 @@ def normalize_axes(
                     "the same entity type"
                 )
             entity = variable.entity.key
-            spec = _normalize_axis(
-                axis, counts[dimension_path], path, variable
-            )
+            spec = _normalize_axis(axis, path, variable)
             period = str(spec.get("period", default_period))
             index = spec.get("index", 0)
             if entity not in entity_counts:
@@ -1318,6 +1329,8 @@ class PolicyEngineCountry:
         )
         if axes:
             normalized_household["axes"] = axes
+        elif normalized_household.get("axes") is None:
+            normalized_household.pop("axes", None)
 
         system, simulation = self._build_simulation(
             normalized_household, reform
@@ -1354,7 +1367,7 @@ class PolicyEngineCountry:
                 raise
             entities = household[entity_plural]
             population = simulation.get_population(entity_plural)
-            if "axes" in household:
+            if household.get("axes") is not None:
                 # Core appends the scan point index to each expanded ID.
                 first_id = (
                     f"{entity_id}0" if simulation.has_axes else entity_id

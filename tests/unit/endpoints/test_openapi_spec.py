@@ -165,6 +165,26 @@ def test_calculate_scan_matches_openapi_schema(client, count, nested, period):
     )
 
 
+def test_calculate_null_axes_matches_openapi_schema(client):
+    payload = {
+        "household": {"people": {"p": {"age": {"2024": None}}}, "axes": None}
+    }
+
+    response = client.post("/us/calculate", json=payload)
+
+    assert response.status_code == 200
+    assert response.json["result"]["axes"] is None
+    assert response.json["result"]["people"]["p"]["age"]["2024"] == 40
+    components = api.load_openapi_spec()["components"]
+    for name, body in (
+        ("CalculateRequest", payload),
+        ("CalculateSuccessResponse", response.json),
+    ):
+        OAS30Validator(
+            {"$ref": f"#/components/schemas/{name}", "components": components}
+        ).validate(body)
+
+
 def test_home_response_matches_openapi_schema(client):
     response_payload = json.loads(client.get("/").data)
     documented_result = api.load_openapi_spec()["paths"]["/"]["get"][

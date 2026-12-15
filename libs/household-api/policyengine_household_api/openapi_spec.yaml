@@ -500,7 +500,9 @@ components:
           $ref: "#/components/schemas/EntityGroup"
         axes:
           type: array
+          nullable: true
           description: >-
+            Omit axes or send null for single values without a scan.
             Each entry defines one scan dimension. An inner list pairs
             parallel axes that share a count and entity type. Separate
             dimensions form a cross product. No two axes may target the
@@ -632,11 +634,13 @@ components:
       properties:
         axes:
           type: array
+          nullable: true
           maxItems: 10
           description: >-
             Echoes the scan dimensions that remain after the API drops
             deprecated axes. Each dimension keeps its original object or
-            list form, period spelling and count type.
+            list form, period spelling and count type. An explicit null
+            is echoed as null.
           items:
             $ref: "#/components/schemas/AxisEntry"
       additionalProperties:

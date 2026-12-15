@@ -5,6 +5,7 @@ from policyengine_observability import record_error
 from policyengine_observability import segment
 from policyengine_observability import set_attribute
 from pydantic import ValidationError
+from werkzeug.exceptions import HTTPException
 from policyengine_household_api.country import (
     COUNTRIES,
     CalculationInputError,
@@ -112,6 +113,9 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
             household_json = payload.get("household", {})
             policy_json = payload.get("policy", {})
         return _calculate(country, household_json, policy_json)
+    except HTTPException:
+        # Let Flask handle HTTP errors encountered while reading the body.
+        raise
     except CalculationInputError as e:
         record_error(e, handled=True, status_code=400, include_stack=False)
         return _json_response(

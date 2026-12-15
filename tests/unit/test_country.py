@@ -651,6 +651,55 @@ def test_calculate_reports_original_count_before_policy_errors(
     }
 
 
+@pytest.mark.parametrize(
+    "person,count",
+    [
+        ({"age": {"bogus": None}}, 101),
+        ({"unknown_variable": {"2024": None}}, 101),
+        ({"age": {"2024": None}}, "-1"),
+        ({"age": {"2024": None}}, "+101"),
+    ],
+)
+def test_calculate_reports_axis_count_range_first(client, person, count):
+    household = {
+        "people": {"p": person},
+        "axes": [dict(AGE_AXIS, count=count)],
+    }
+
+    response = client.post("/us/calculate", json={"household": household})
+
+    assert response.status_code == 400
+    assert response.json == {
+        "status": "error",
+        "message": (
+            f"'axes[0].count' must be between 1 and 100; got {int(count)}"
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    "tax_unit", [None, {"members": None}, {"members": [{}]}]
+)
+def test_malformed_singular_group_preserves_policy_error(client, tax_unit):
+    household = {
+        "people": {"p": {}},
+        "tax_unit": tax_unit,
+        "axes": [
+            dict(AGE_AXIS, name="adjusted_gross_income", min=100, max=200)
+        ],
+    }
+
+    response = client.post(
+        "/us/calculate", json={"household": household, "policy": []}
+    )
+
+    assert response.status_code == 400
+    assert response.json == {
+        "status": "error",
+        "message": "'policy' must be a JSON object",
+    }
+
+
 def test_calculate_rejects_parallel_axes_on_different_entities(client):
     income = dict(
         AGE_AXIS, name="adjusted_gross_income", count="2", min=100, max=200
@@ -732,7 +781,9 @@ def test_calculate_normalizes_only_the_engine_axis_period(
 
 
 @pytest.mark.parametrize("nested", [False, True])
-@pytest.mark.parametrize("period", ["not-a-period", None, "ETERNITY"])
+@pytest.mark.parametrize(
+    "period", ["not-a-period", None, "ETERNITY", 0, "0001"]
+)
 def test_calculate_rejects_invalid_axis_period(client, period, nested):
     axis = dict(AGE_AXIS, period=period)
     household = {
