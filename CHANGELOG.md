@@ -1,3 +1,10 @@
+## [0.34.6] - 2026-12-16
+
+### Changed
+
+- Update PolicyEngine US to 2.230.2.
+
+
 ## [0.34.5] - 2026-12-14
 
 ### Fixed
