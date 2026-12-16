@@ -1093,7 +1093,7 @@ def get_requested_computations(household: dict):
 
 
 def _dict_items(value):
-    """Return a dictionary's items, or nothing for axes and lists of members."""
+    """Return a dictionary's items, or nothing for any other value."""
     return value.items() if isinstance(value, dict) else ()
 
 

@@ -276,18 +276,33 @@ class TestGetRequestedComputations:
                 "you": {"age": {"2026": 40}, "income_tax": {"2026": None}}
             },
             "households": {"household": {"members": ["you"]}},
-            "axes": [[{"name": "age", "period": None, "count": 2}]],
+            "axes": [
+                [
+                    {
+                        "name": "age",
+                        "period": "2026",
+                        "min": 30,
+                        "max": 50,
+                        "count": 2,
+                        "index": None,
+                    }
+                ]
+            ],
         }
 
         assert get_requested_computations(household) == [
             ("people", "you", "income_tax", "2026")
         ]
 
-    def test_person_name_can_contain_a_slash(self):
-        household = {"people": {"Ann/Bo": {"income_tax": {"2026": None}}}}
+    @pytest.mark.parametrize("name", ["Ann/Bo", ""])
+    def test_any_person_name_is_kept(self, name):
+        household = {
+            "people": {name: {"income_tax": {"2026": None, "2025": None}}}
+        }
 
         assert get_requested_computations(household) == [
-            ("people", "Ann/Bo", "income_tax", "2026")
+            ("people", name, "income_tax", "2026"),
+            ("people", name, "income_tax", "2025"),
         ]
 
 
