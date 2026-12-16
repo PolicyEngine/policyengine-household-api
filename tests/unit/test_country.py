@@ -23,6 +23,7 @@ from importlib.metadata import PackageNotFoundError
 from policyengine_household_api.country import (
     COUNTRIES,
     PolicyEngineCountry,
+    get_requested_computations,
 )
 from policyengine_household_api.constants import COUNTRY_PACKAGE_VERSIONS
 
@@ -266,6 +267,28 @@ class TestCastReformValue:
         parameter = self._parameter({"2015-01-01": None, "2020-01-01": 0.25})
 
         assert PolicyEngineCountry._cast_reform_value(parameter, "0.3") == 0.3
+
+
+class TestGetRequestedComputations:
+    def test_lists_only_cells_set_to_none(self):
+        household = {
+            "people": {
+                "you": {"age": {"2026": 40}, "income_tax": {"2026": None}}
+            },
+            "households": {"household": {"members": ["you"]}},
+            "axes": [[{"name": "age", "period": None, "count": 2}]],
+        }
+
+        assert get_requested_computations(household) == [
+            ("people", "you", "income_tax", "2026")
+        ]
+
+    def test_person_name_can_contain_a_slash(self):
+        household = {"people": {"Ann/Bo": {"income_tax": {"2026": None}}}}
+
+        assert get_requested_computations(household) == [
+            ("people", "Ann/Bo", "income_tax", "2026")
+        ]
 
 
 class TestPolicyEngineBundle:
