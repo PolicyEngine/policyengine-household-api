@@ -55,7 +55,12 @@ paths:
     post:
       summary: Calculate household and policy without storing data
       operationId: get_calculate
-      description: Lightweight endpoint for passing in household JSON objects and calculating without storing data. Specify the country ID.
+      description: >-
+        Calculate household outcomes for the specified country without storing
+        data. If any requested calculation fails, the API fails the entire
+        request, with or without axes. The error response omits `result`,
+        `warnings` and `policyengine_bundle`, even if earlier calculations
+        succeeded.
       security:
         - bearerAuth: []
       parameters:
@@ -157,7 +162,13 @@ paths:
                       data_version: null
                       dataset: null
         "400":
-          description: Invalid request payload, unsupported household variable, or malformed policy period key.
+          description: >-
+            The API requires a JSON object. It rejects invalid inputs, scan
+            axes or periods, unsupported variables and missing prerequisites.
+            The numeric range check rejects only values that Python cannot
+            represent as finite floats. A finite value such as 1e40 for
+            employment_income still passes this check even if it exceeds
+            the model's storage range.
           content:
             application/json:
               schema:
@@ -211,7 +222,11 @@ paths:
                       current: "1.0.0"
                       frontier: "2.0.0"
         "500":
-          description: Error calculating household under policy.
+          description: >-
+            The API encountered an unexpected error during validation,
+            calculation or serialization. It also returns HTTP 500 for
+            policy conversion failures outside the numeric range check
+            described under HTTP 400.
           content:
             application/json:
               schema:
@@ -452,11 +467,12 @@ components:
             period-keyed values, e.g.
             {"gov.hmrc.income_tax.allowances.personal_allowance.amount":
             {"2026-01-01.2026-12-31": 15000}}. Each period key must be two
-            dot-separated instants (start.stop). Values are cast to the
-            parameter's type; boolean parameters accept true/false,
-            "true"/"false", "1"/"0", or the numbers 0/1. Malformed period
-            keys return a 400. Values that cannot be cast to the parameter's
-            type return a 500 with a descriptive message.
+            dot-separated instants (start.stop). The API casts each value to
+            the parameter's type. Boolean parameters accept true/false,
+            "true"/"false", "1"/"0", or the numbers 0/1. The API returns
+            HTTP 400 for malformed period keys or numbers that Python cannot
+            represent as finite floats, including non-finite conversion results.
+            Other failed casts return HTTP 500 with a descriptive message.
           additionalProperties: true
         version:
           type: string
@@ -484,7 +500,16 @@ components:
           $ref: "#/components/schemas/EntityGroup"
         axes:
           type: array
-          description: Optional scan axes. Each axis can vary one variable over a bounded range.
+          nullable: true
+          description: >-
+            Omit axes or send null for single values without a scan.
+            Each entry defines one scan dimension. An inner list pairs
+            parallel axes that share a count and entity type. Separate
+            dimensions form a cross product. No two axes may target the
+            same variable, period and entity index. The API drops deprecated
+            axes before checking counts and limits. It accepts up to 10
+            dimensions and 10,000 scan points, multiplying one count per
+            dimension. Invalid scans return HTTP 400.
           items:
             $ref: "#/components/schemas/AxisEntry"
       additionalProperties:
@@ -518,10 +543,10 @@ components:
       example:
         "2025": 50000
     HouseholdValue:
-      description: A model input or output value for one period.
-      nullable: true
+      description: A model input or output for one period. Supply null to request a calculation.
       oneOf:
         - type: number
+          nullable: true
         - type: string
         - type: boolean
         - type: array
@@ -529,10 +554,11 @@ components:
         - type: object
           additionalProperties: true
     AxisEntry:
-      description: A single axis specification or a crossed list of axis specifications.
+      description: A single axis specification or a nonempty list of parallel axes.
       oneOf:
         - $ref: "#/components/schemas/Axis"
         - type: array
+          minItems: 1
           items:
             $ref: "#/components/schemas/Axis"
     Axis:
@@ -548,19 +574,35 @@ components:
           description: Variable name to scan.
           example: employment_income
         period:
-          type: string
-          description: Period to scan.
+          description: A period string or integer year compatible with the variable.
+          oneOf:
+            - type: string
+            - type: integer
           example: "2025"
+        index:
+          type: integer
+          minimum: 0
+          description: Zero-based index within the variable's entity population before the scan.
+          default: 0
         min:
           type: number
+          description: Finite starting value.
           example: 0
         max:
           type: number
+          description: Finite ending value.
           example: 100000
         count:
-          type: integer
-          minimum: 1
-          maximum: 100
+          description: >-
+            Number of scan points from 1 through 100. Supply an integer,
+            an integral float or a string of digits, such as 2, 2.0 or "2".
+          oneOf:
+            - type: number
+              minimum: 1
+              maximum: 100
+              multipleOf: 1
+            - type: string
+              pattern: '^0*([1-9][0-9]?|100)$'
           example: 11
     CalculateSuccessResponse:
       type: object
@@ -589,6 +631,18 @@ components:
     CalculationResult:
       type: object
       description: Calculated household data, keyed by entity group, entity ID, variable name, and period.
+      properties:
+        axes:
+          type: array
+          nullable: true
+          maxItems: 10
+          description: >-
+            Echoes the scan dimensions that remain after the API drops
+            deprecated axes. Each dimension keeps its original object or
+            list form, period spelling and count type. An explicit null
+            is echoed as null.
+          items:
+            $ref: "#/components/schemas/AxisEntry"
       additionalProperties:
         $ref: "#/components/schemas/EntityGroup"
     PolicyEngineBundle:

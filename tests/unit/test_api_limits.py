@@ -168,3 +168,13 @@ def test_oversized_json_request_returns_413(client):
         app.config["MAX_CONTENT_LENGTH"] = original_limit
 
     assert response.status_code == 413
+
+
+@pytest.mark.parametrize("route", ["/us/calculate", "/us/calculate_demo"])
+def test_oversized_body_keeps_flask_response(client, monkeypatch, route):
+    monkeypatch.setitem(app.config, "MAX_CONTENT_LENGTH", 16)
+
+    response = client.post(route, json={"household": {"people": {"p": {}}}})
+
+    assert response.status_code == 413
+    assert response.mimetype == "text/html"
