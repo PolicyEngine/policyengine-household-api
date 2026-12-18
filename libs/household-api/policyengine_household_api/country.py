@@ -15,7 +15,6 @@ from policyengine_core.parameters import get_parameter
 from policyengine_core.model_api import Enum
 from policyengine_core.periods import instant, period as parse_period
 import copy
-import dpath
 import math
 from dataclasses import dataclass
 
@@ -1082,22 +1081,24 @@ class PolicyEngineCountry:
 
 
 def get_requested_computations(household: dict):
-    requested_computations = dpath.search(
-        household,
-        "*/*/*/*",
-        afilter=lambda t: t is None,
-        yielded=True,
-    )
-    requested_computation_data = []
+    """List (entity plural, entity id, variable, period) for each None cell.
 
-    for computation in requested_computations:
-        path = computation[0]
-        entity_plural, entity_id, variable_name, period = path.split("/")
-        requested_computation_data.append(
-            (entity_plural, entity_id, variable_name, period)
-        )
+    Only dictionaries are walked, so a None inside a list, such as a blank
+    field in ``axes``, is not a cell to calculate.
+    """
+    return [
+        (entity_plural, entity_id, variable_name, period)
+        for entity_plural, entities in _dict_items(household)
+        for entity_id, variables in _dict_items(entities)
+        for variable_name, values in _dict_items(variables)
+        for period, value in _dict_items(values)
+        if value is None
+    ]
 
-    return requested_computation_data
+
+def _dict_items(value):
+    """Return a dictionary's items, or nothing for any other value."""
+    return value.items() if isinstance(value, dict) else ()
 
 
 COUNTRIES = {

@@ -23,6 +23,7 @@ from importlib.metadata import PackageNotFoundError
 from policyengine_household_api.country import (
     COUNTRIES,
     PolicyEngineCountry,
+    get_requested_computations,
 )
 from policyengine_household_api.constants import COUNTRY_PACKAGE_VERSIONS
 
@@ -108,6 +109,31 @@ class TestCalculateUK:
         ]
         assert isinstance(universal_credit, float)
         assert universal_credit > 0
+
+    @pytest.mark.parametrize("name", ["Ann/Bo", ""])
+    def test_calculate_fills_a_cell_for_any_person_name(
+        self, uk_country, name
+    ):
+        # Issue #1729: a slash in a name, or an empty name, used to raise
+        # an error before any value was calculated.
+        result = uk_country.calculate(
+            household={
+                "people": {
+                    name: {
+                        "age": {"2026": 30},
+                        "employment_income": {"2026": 15_000},
+                        "income_tax": {"2026": None},
+                    }
+                },
+                "benunits": {"benunit": {"members": [name]}},
+                "households": {"household": {"members": [name]}},
+            },
+            reform=None,
+        )
+
+        income_tax = result["people"][name]["income_tax"]["2026"]
+        assert isinstance(income_tax, float)
+        assert income_tax > 0
 
     def test_calculate_decodes_enum_outputs(self, uk_country):
         # Wrapper-style Simulations return enum results as plain string
@@ -266,6 +292,43 @@ class TestCastReformValue:
         parameter = self._parameter({"2015-01-01": None, "2020-01-01": 0.25})
 
         assert PolicyEngineCountry._cast_reform_value(parameter, "0.3") == 0.3
+
+
+class TestGetRequestedComputations:
+    def test_lists_only_cells_set_to_none(self):
+        household = {
+            "people": {
+                "you": {"age": {"2026": 40}, "income_tax": {"2026": None}}
+            },
+            "households": {"household": {"members": ["you"]}},
+            "axes": [
+                [
+                    {
+                        "name": "age",
+                        "period": "2026",
+                        "min": 30,
+                        "max": 50,
+                        "count": 2,
+                        "index": None,
+                    }
+                ]
+            ],
+        }
+
+        assert get_requested_computations(household) == [
+            ("people", "you", "income_tax", "2026")
+        ]
+
+    @pytest.mark.parametrize("name", ["Ann/Bo", ""])
+    def test_any_person_name_is_kept(self, name):
+        household = {
+            "people": {name: {"income_tax": {"2026": None, "2025": None}}}
+        }
+
+        assert get_requested_computations(household) == [
+            ("people", name, "income_tax", "2026"),
+            ("people", name, "income_tax", "2025"),
+        ]
 
 
 class TestPolicyEngineBundle:
