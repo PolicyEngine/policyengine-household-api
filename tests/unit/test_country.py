@@ -110,6 +110,31 @@ class TestCalculateUK:
         assert isinstance(universal_credit, float)
         assert universal_credit > 0
 
+    @pytest.mark.parametrize("name", ["Ann/Bo", ""])
+    def test_calculate_fills_a_cell_for_any_person_name(
+        self, uk_country, name
+    ):
+        # Issue #1729: a slash in a name, or an empty name, used to raise
+        # an error before any value was calculated.
+        result = uk_country.calculate(
+            household={
+                "people": {
+                    name: {
+                        "age": {"2026": 30},
+                        "employment_income": {"2026": 15_000},
+                        "income_tax": {"2026": None},
+                    }
+                },
+                "benunits": {"benunit": {"members": [name]}},
+                "households": {"household": {"members": [name]}},
+            },
+            reform=None,
+        )
+
+        income_tax = result["people"][name]["income_tax"]["2026"]
+        assert isinstance(income_tax, float)
+        assert income_tax > 0
+
     def test_calculate_decodes_enum_outputs(self, uk_country):
         # Wrapper-style Simulations return enum results as plain string
         # arrays rather than EnumArray; the response loop must serialize
