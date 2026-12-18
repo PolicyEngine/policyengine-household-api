@@ -1081,7 +1081,11 @@ class PolicyEngineCountry:
 
 
 def get_requested_computations(household: dict):
-    """List the (entity plural, entity id, variable, period) cells set to None."""
+    """List (entity plural, entity id, variable, period) for each None cell.
+
+    Only dictionaries are walked, so a None inside a list, such as a blank
+    field in ``axes``, is not a cell to calculate.
+    """
     return [
         (entity_plural, entity_id, variable_name, period)
         for entity_plural, entities in _dict_items(household)
