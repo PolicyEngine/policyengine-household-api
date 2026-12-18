@@ -1,3 +1,10 @@
+## [0.34.7] - 2026-12-18
+
+### Fixed
+
+- Household calculations no longer fail when a person or group name contains a slash, such as `Ann/Bo`, or is empty.
+
+
 ## [0.34.6] - 2026-12-16
 
 ### Changed
