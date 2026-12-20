@@ -71,8 +71,7 @@ gateway_image="${image_base}/${gateway_service}:${image_tag}"
 gateway_min_instances="${HOUSEHOLD_CLOUD_RUN_GATEWAY_MIN_INSTANCES:-1}"
 gateway_max_instances="${HOUSEHOLD_CLOUD_RUN_GATEWAY_MAX_INSTANCES:-20}"
 gateway_concurrency="${HOUSEHOLD_CLOUD_RUN_GATEWAY_CONCURRENCY:-32}"
-if ! [[ "${gateway_concurrency}" =~ ^[0-9]+$ ]] ||
-  [ "${gateway_concurrency}" -le 0 ]; then
+if ! [[ "${gateway_concurrency}" =~ ^[1-9][0-9]*$ ]]; then
   echo "::error::HOUSEHOLD_CLOUD_RUN_GATEWAY_CONCURRENCY (${gateway_concurrency}) must be a positive integer"
   exit 1
 fi
@@ -111,8 +110,7 @@ worker_probe_failure_threshold="${HOUSEHOLD_CLOUD_RUN_WORKER_PROBE_FAILURE_THRES
 
 require_analytics_cloud_tasks_env
 
-if ! [[ "${gateway_concurrency}" =~ ^[0-9]+$ ]] ||
-  ! [[ "${gateway_threads}" =~ ^[0-9]+$ ]] ||
+if ! [[ "${gateway_threads}" =~ ^[1-9][0-9]*$ ]] ||
   [ "${gateway_threads}" -le "${gateway_concurrency}" ]; then
   echo "::error::HOUSEHOLD_CLOUD_RUN_GATEWAY_THREADS (${gateway_threads}) must be greater than HOUSEHOLD_CLOUD_RUN_GATEWAY_CONCURRENCY (${gateway_concurrency}) to reserve HTTP probe capacity"
   exit 1

@@ -385,32 +385,38 @@ class _PeerHealthStore:
     def publish(
         self,
         *,
-        request_saturated_for: float | None,
-        probe_saturated_for: float | None,
-        abandoned_for: float | None,
-    ) -> None:
+        sample: Callable[[], tuple[float | None, float | None, float | None]],
+    ) -> tuple[float | None, float | None, float | None]:
         pid = self._current_pid()
-        now = self._wall_clock()
-        payload = {
-            "pid": pid,
-            "request_saturated_since": (
-                now - request_saturated_for
-                if request_saturated_for is not None
-                else None
-            ),
-            "probe_saturated_since": (
-                now - probe_saturated_for
-                if probe_saturated_for is not None
-                else None
-            ),
-            "abandoned_since": (
-                now - abandoned_for if abandoned_for is not None else None
-            ),
-            "updated_at": now,
-        }
         target = self._dir / f"worker-{pid}.json"
         temp = self._dir / f".worker-{pid}.{threading.get_ident()}.tmp"
         with self._lock:
+            # Sample local wedge gauges inside the lock so out-of-order
+            # callbacks across threads cannot overwrite a newer clear state
+            # with a stale start timestamp.
+            (
+                request_saturated_for,
+                probe_saturated_for,
+                abandoned_for,
+            ) = sample()
+            now = self._wall_clock()
+            payload = {
+                "pid": pid,
+                "request_saturated_since": (
+                    now - request_saturated_for
+                    if request_saturated_for is not None
+                    else None
+                ),
+                "probe_saturated_since": (
+                    now - probe_saturated_for
+                    if probe_saturated_for is not None
+                    else None
+                ),
+                "abandoned_since": (
+                    now - abandoned_for if abandoned_for is not None else None
+                ),
+                "updated_at": now,
+            }
             try:
                 self._dir.mkdir(parents=True, exist_ok=True)
                 temp.write_text(json.dumps(payload), encoding="utf-8")
@@ -421,6 +427,11 @@ class _PeerHealthStore:
                 except OSError:
                     pass
                 LOGGER.debug("Failed to publish peer gateway health state")
+            return (
+                request_saturated_for,
+                probe_saturated_for,
+                abandoned_for,
+            )
 
     def peer_wedge_reason(self, threshold_seconds: float) -> str | None:
         my_pid = self._current_pid()
@@ -518,6 +529,12 @@ class CircuitRegistry:
         with self._lock:
             self._circuits[channel].last_probe_at = self._time()
 
+    def _request_retention_window(self, policy: ModalCircuitPolicy) -> float:
+        return max(
+            policy.unconfirmed_failure_window_seconds,
+            policy.sustained_failure_seconds,
+        )
+
     def record_success(
         self,
         channel: str,
@@ -537,7 +554,7 @@ class CircuitRegistry:
                 self._trim_attempt_list(
                     circuit.request_attempts,
                     now,
-                    policy.unconfirmed_failure_window_seconds,
+                    self._request_retention_window(policy),
                 )
             circuit.recovery_successes = 0
 
@@ -561,7 +578,7 @@ class CircuitRegistry:
                 self._trim_attempt_list(
                     circuit.request_attempts,
                     now,
-                    policy.unconfirmed_failure_window_seconds,
+                    self._request_retention_window(policy),
                 )
             if circuit.is_open:
                 return False
@@ -588,13 +605,19 @@ class CircuitRegistry:
             self._trim_attempt_list(
                 circuit.request_attempts,
                 now,
-                policy.unconfirmed_failure_window_seconds,
+                self._request_retention_window(policy),
             )
             if circuit.is_open:
                 return False
             req_attempts = circuit.request_attempts or []
+            window_cutoff = now - policy.unconfirmed_failure_window_seconds
+            window_attempts = [
+                attempt
+                for attempt in req_attempts
+                if attempt[0] >= window_cutoff
+            ]
             if self._threshold_reached(
-                req_attempts,
+                window_attempts,
                 policy,
                 min_failures=max(
                     policy.unconfirmed_failure_min_count,
@@ -602,14 +625,18 @@ class CircuitRegistry:
                 ),
             ):
                 return True
-            # Low-traffic sustained black-hole: all attempts in the rolling
-            # Tier 2 window are failures (so ancient blips separated by hours
-            # naturally expire), with at least sustained_failure_min_count
-            # failures spanning >= sustained_failure_seconds.
+            # Low-traffic sustained black-hole: examine the trailing
+            # consecutive-failure suffix after the last request success so a
+            # pre-outage success does not delay failover while ancient blips
+            # separated by hours still expire out of the retention window.
+            trailing_failures: list[float] = []
+            for ts, succeeded in reversed(req_attempts):
+                if succeeded:
+                    break
+                trailing_failures.append(ts)
             if (
-                len(req_attempts) >= policy.sustained_failure_min_count
-                and all(not succeeded for _, succeeded in req_attempts)
-                and req_attempts[-1][0] - req_attempts[0][0]
+                len(trailing_failures) >= policy.sustained_failure_min_count
+                and trailing_failures[0] - trailing_failures[-1]
                 >= policy.sustained_failure_seconds
             ):
                 return True
@@ -893,18 +920,25 @@ def create_gateway_app(
     request_monitor: _ExecutorMonitor
     probe_monitor: _ExecutorMonitor
 
+    def _sample_local_wedge() -> tuple[
+        float | None, float | None, float | None
+    ]:
+        abandoned_elapsed = modal_async_abandoned_elapsed()
+        if abandoned_elapsed is None:
+            abandoned_fallback = modal_async_abandoned_duration()
+            abandoned_elapsed = (
+                abandoned_fallback if abandoned_fallback > 0 else None
+            )
+        return (
+            request_monitor.saturation_elapsed(_MODAL_EXECUTOR_SEMAPHORE),
+            probe_monitor.saturation_elapsed(_MODAL_PROBE_EXECUTOR_SEMAPHORE),
+            abandoned_elapsed,
+        )
+
     def _publish_peer_health() -> None:
         if peer_health is None:
             return
-        peer_health.publish(
-            request_saturated_for=request_monitor.saturation_elapsed(
-                _MODAL_EXECUTOR_SEMAPHORE
-            ),
-            probe_saturated_for=probe_monitor.saturation_elapsed(
-                _MODAL_PROBE_EXECUTOR_SEMAPHORE
-            ),
-            abandoned_for=modal_async_abandoned_elapsed(),
-        )
+        peer_health.publish(sample=_sample_local_wedge)
 
     request_monitor = _ExecutorMonitor(
         capacity=MODAL_EXECUTOR_MAX_WORKERS,
@@ -926,28 +960,17 @@ def create_gateway_app(
         register_modal_abandonment_listener(_publish_peer_health)
 
     def _gateway_wedge_reason(threshold_seconds: float) -> str | None:
-        request_elapsed = request_monitor.saturation_elapsed(
-            _MODAL_EXECUTOR_SEMAPHORE
-        )
-        probe_elapsed = probe_monitor.saturation_elapsed(
-            _MODAL_PROBE_EXECUTOR_SEMAPHORE
-        )
-        abandoned_elapsed = modal_async_abandoned_elapsed()
-        abandoned_for = (
-            abandoned_elapsed
-            if abandoned_elapsed is not None
-            else modal_async_abandoned_duration()
-        )
         if peer_health is not None:
-            peer_health.publish(
-                request_saturated_for=request_elapsed,
-                probe_saturated_for=probe_elapsed,
-                abandoned_for=(
-                    abandoned_elapsed
-                    if abandoned_elapsed is not None
-                    else (abandoned_for if abandoned_for > 0 else None)
-                ),
+            request_elapsed, probe_elapsed, abandoned_elapsed = (
+                peer_health.publish(sample=_sample_local_wedge)
             )
+        else:
+            request_elapsed, probe_elapsed, abandoned_elapsed = (
+                _sample_local_wedge()
+            )
+        abandoned_for = (
+            abandoned_elapsed if abandoned_elapsed is not None else 0.0
+        )
         if (
             request_elapsed is not None
             and request_elapsed >= threshold_seconds

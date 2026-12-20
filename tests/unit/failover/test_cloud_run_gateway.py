@@ -2111,25 +2111,40 @@ def test_default_policy_tier2_trips_on_90s_timeout_waves_with_healthy_probes():
 
 def test_default_policy_tier2_trips_on_low_traffic_overnight_blackhole():
     clock = [1000.0]
+    failing = [False]
+
+    def modal_request(app_name, payload):
+        if failing[0]:
+            raise ModalBackendUnavailable(
+                "Modal operation timed out after 90s"
+            )
+        return _json_response({"backend": "modal"})
+
     client = _client(
         clock=lambda: clock[0],
-        modal_request=lambda app_name, payload: (_ for _ in ()).throw(
-            ModalBackendUnavailable("Modal operation timed out after 90s")
-        ),
+        modal_request=modal_request,
         modal_health_probe=lambda app_name: None,
         modal_canary_probe=lambda: None,
         circuit_policy=ModalCircuitPolicy(),
     )
 
+    # A healthy pre-outage request at t=1000 must NOT suppress the sustained
+    # consecutive-failure suffix when a black-hole starts 10s later.
+    ok = client.post("/us/calculate", json={"household": {}})
+    assert ok.status_code == 200
+    assert ok.headers["X-PolicyEngine-Backend"] == "modal"
+
+    failing[0] = True
     # 1 request every 95 seconds (too slow to ever hit 10 failures in 60s),
     # with healthy probes every 15s: 3 consecutive request failures spanning
-    # >= 180s with zero request successes must still open the circuit.
+    # >= 180s after the last success must open the circuit on schedule.
+    clock[0] = 1010.0
     r1 = client.post("/us/calculate", json={"household": {}})
     assert r1.status_code == 503
-    clock[0] = 1095.0
+    clock[0] = 1105.0
     r2 = client.post("/us/calculate", json={"household": {}})
     assert r2.status_code == 503
-    clock[0] = 1190.0
+    clock[0] = 1200.0
     r3 = client.post("/us/calculate", json={"household": {}})
     assert r3.status_code == 200
     assert r3.headers["X-PolicyEngine-Backend"] == "cloud_run"
