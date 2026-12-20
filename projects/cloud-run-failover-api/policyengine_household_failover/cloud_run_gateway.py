@@ -530,9 +530,14 @@ class CircuitRegistry:
             self._circuits[channel].last_probe_at = self._time()
 
     def _request_retention_window(self, policy: ModalCircuitPolicy) -> float:
+        # Retain headroom past sustained_failure_seconds so the oldest failure
+        # in a sustained cadence is not trimmed before the trailing span reaches
+        # sustained_failure_seconds (even when sustained_failure_seconds >=
+        # unconfirmed_failure_window_seconds or now advances past t_last on a
+        # real monotonic clock).
         return max(
             policy.unconfirmed_failure_window_seconds,
-            policy.sustained_failure_seconds,
+            policy.sustained_failure_seconds * 2.0,
         )
 
     def record_success(

@@ -2151,6 +2151,51 @@ def test_default_policy_tier2_trips_on_low_traffic_overnight_blackhole():
     assert r3.headers["X-PolicyEngine-Primary-State"] == "unhealthy"
 
 
+def test_tier2_sustained_failures_trip_when_sustained_exceeds_unconfirmed_window():
+    # Simulate a monotonic clock that advances slightly between record_failure()
+    # and unconfirmed_threshold_reached() when sustained_failure_seconds >
+    # unconfirmed_failure_window_seconds.
+    now = [1000.0]
+
+    def ticking_clock() -> float:
+        now[0] += 0.01
+        return now[0]
+
+    policy = ModalCircuitPolicy(
+        failure_min_count=10,
+        unconfirmed_failure_min_count=15,
+        unconfirmed_failure_window_seconds=60.0,
+        sustained_failure_seconds=180.0,
+        sustained_failure_min_count=3,
+    )
+    registry = CircuitRegistry(time_source=ticking_clock)
+
+    registry.record_failure("current", policy)
+    assert registry.unconfirmed_threshold_reached("current", policy) is False
+
+    now[0] = 1095.0
+    registry.record_failure("current", policy)
+    assert registry.unconfirmed_threshold_reached("current", policy) is False
+
+    now[0] = 1190.0
+    registry.record_failure("current", policy)
+    assert registry.unconfirmed_threshold_reached("current", policy) is True
+
+    # Ancient isolated blips farther apart than 2 * sustained_failure_seconds
+    # still expire out of the retention window and must not trip Tier 2.
+    stale_registry = CircuitRegistry(time_source=ticking_clock)
+    now[0] = 2000.0
+    stale_registry.record_failure("current", policy)
+    now[0] = 2370.0
+    stale_registry.record_failure("current", policy)
+    now[0] = 2740.0
+    stale_registry.record_failure("current", policy)
+    assert (
+        stale_registry.unconfirmed_threshold_reached("current", policy)
+        is False
+    )
+
+
 def test_tier2_tracks_request_only_history_excluding_health_probes():
     clock = [100.0]
     client = _client(
