@@ -71,6 +71,10 @@ gateway_image="${image_base}/${gateway_service}:${image_tag}"
 gateway_min_instances="${HOUSEHOLD_CLOUD_RUN_GATEWAY_MIN_INSTANCES:-1}"
 gateway_max_instances="${HOUSEHOLD_CLOUD_RUN_GATEWAY_MAX_INSTANCES:-20}"
 gateway_concurrency="${HOUSEHOLD_CLOUD_RUN_GATEWAY_CONCURRENCY:-32}"
+# Reserve HTTP threads above Cloud Run concurrency so /liveness_check and
+# /readiness_check still execute promptly when every client slot is busy with
+# long Modal or fallback requests.
+gateway_threads="${HOUSEHOLD_CLOUD_RUN_GATEWAY_THREADS:-$((gateway_concurrency + 8))}"
 gateway_timeout="${HOUSEHOLD_CLOUD_RUN_GATEWAY_TIMEOUT_SECONDS:-1200}"
 gateway_cpu="${HOUSEHOLD_CLOUD_RUN_GATEWAY_CPU:-1}"
 gateway_memory="${HOUSEHOLD_CLOUD_RUN_GATEWAY_MEMORY:-512Mi}"
@@ -101,6 +105,32 @@ worker_probe_timeout_seconds="${HOUSEHOLD_CLOUD_RUN_WORKER_PROBE_TIMEOUT_SECONDS
 worker_probe_failure_threshold="${HOUSEHOLD_CLOUD_RUN_WORKER_PROBE_FAILURE_THRESHOLD:-60}"
 
 require_analytics_cloud_tasks_env
+
+if ! [[ "${gateway_concurrency}" =~ ^[0-9]+$ ]] ||
+  ! [[ "${gateway_threads}" =~ ^[0-9]+$ ]] ||
+  [ "${gateway_threads}" -le "${gateway_concurrency}" ]; then
+  echo "::error::HOUSEHOLD_CLOUD_RUN_GATEWAY_THREADS (${gateway_threads}) must be greater than HOUSEHOLD_CLOUD_RUN_GATEWAY_CONCURRENCY (${gateway_concurrency}) to reserve HTTP probe capacity"
+  exit 1
+fi
+
+# Validate worker and gateway probe settings up front before building images,
+# publishing the GCS manifest, or mutating any live Cloud Run service.
+"${uv_bin}" run python "${startup_probe_script}" \
+  --validate-only \
+  --path /liveness_check \
+  --period-seconds "${worker_probe_period_seconds}" \
+  --timeout-seconds "${worker_probe_timeout_seconds}" \
+  --failure-threshold "${worker_probe_failure_threshold}"
+"${uv_bin}" run python "${startup_probe_script}" \
+  --validate-only \
+  --path /liveness_check \
+  --period-seconds "${gateway_probe_period_seconds}" \
+  --timeout-seconds "${gateway_probe_timeout_seconds}" \
+  --failure-threshold "${gateway_probe_failure_threshold}" \
+  --liveness-path /liveness_check \
+  --liveness-period-seconds "${gateway_liveness_period_seconds}" \
+  --liveness-timeout-seconds "${gateway_liveness_timeout_seconds}" \
+  --liveness-failure-threshold "${gateway_liveness_failure_threshold}"
 
 analytics_writer_url=""
 cloud_tasks_target_url=""
@@ -272,6 +302,7 @@ done < "${worker_urls_tsv}"
 : > "${gateway_secrets_file}"
 append_env_value "${gateway_env_file}" APP__ENVIRONMENT "${environment}"
 append_observability_env "${gateway_env_file}"
+append_env_value "${gateway_env_file}" WEB_THREADS "${gateway_threads}"
 append_env_value "${gateway_env_file}" MODAL_ENVIRONMENT "${MODAL_ENVIRONMENT}"
 append_env_if_set "${gateway_env_file}" AUTH0_ADDRESS_NO_DOMAIN
 append_env_if_set "${gateway_env_file}" AUTH0_AUDIENCE_NO_DOMAIN
@@ -305,6 +336,15 @@ append_env_if_set \
 append_env_if_set \
   "${gateway_env_file}" \
   HOUSEHOLD_FAILOVER_MODAL_UNCONFIRMED_FAILURE_MIN_COUNT
+append_env_if_set \
+  "${gateway_env_file}" \
+  HOUSEHOLD_FAILOVER_MODAL_UNCONFIRMED_FAILURE_WINDOW_SECONDS
+append_env_if_set \
+  "${gateway_env_file}" \
+  HOUSEHOLD_FAILOVER_MODAL_SUSTAINED_FAILURE_SECONDS
+append_env_if_set \
+  "${gateway_env_file}" \
+  HOUSEHOLD_FAILOVER_MODAL_SUSTAINED_FAILURE_MIN_COUNT
 append_env_if_set \
   "${gateway_env_file}" \
   HOUSEHOLD_FAILOVER_MODAL_FAILURE_RATE

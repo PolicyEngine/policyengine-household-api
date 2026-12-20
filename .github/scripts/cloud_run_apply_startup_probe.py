@@ -10,6 +10,8 @@ import yaml
 
 def main() -> int:
     args = _parse_args()
+    if args.validate_only:
+        return 0
     service = yaml.safe_load(args.input_yaml.read_text())
     apply_startup_probe(
         service,
@@ -42,15 +44,20 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--validate-only",
+        action="store_true",
+        help="Validate probe parameters and exit without reading or writing YAML.",
+    )
+    parser.add_argument(
         "--input-yaml",
         type=Path,
-        required=True,
+        default=None,
         help="Cloud Run service YAML exported with `gcloud run services describe --format export`.",
     )
     parser.add_argument(
         "--output-yaml",
         type=Path,
-        required=True,
+        default=None,
         help="Path to write the patched Cloud Run service YAML.",
     )
     parser.add_argument(
@@ -91,27 +98,33 @@ def _parse_args() -> argparse.Namespace:
         "--liveness-period-seconds",
         type=int,
         default=30,
-        help="Seconds between liveness probe attempts (1-240).",
+        help="Seconds between liveness probe attempts (1-3600).",
     )
     parser.add_argument(
         "--liveness-timeout-seconds",
         type=int,
         default=5,
-        help="Seconds before a liveness probe attempt times out (<= period).",
+        help="Seconds before a liveness probe attempt times out (1-3600, <= period).",
     )
     parser.add_argument(
         "--liveness-failure-threshold",
         type=int,
         default=3,
-        help="Consecutive liveness probe failures before container restart (1-10).",
+        help="Consecutive liveness probe failures before container restart (>= 1).",
     )
     parser.add_argument(
         "--liveness-initial-delay-seconds",
         type=int,
         default=0,
-        help="Seconds to wait after startup before the first liveness probe (0-240).",
+        help="Seconds to wait after startup before the first liveness probe (0-3600).",
     )
     args = parser.parse_args()
+    if not args.validate_only and (
+        args.input_yaml is None or args.output_yaml is None
+    ):
+        raise SystemExit(
+            "--input-yaml and --output-yaml are required unless --validate-only is set"
+        )
     for option_name, value in (
         ("--period-seconds", args.period_seconds),
         ("--timeout-seconds", args.timeout_seconds),
@@ -122,26 +135,26 @@ def _parse_args() -> argparse.Namespace:
     if args.initial_delay_seconds < 0:
         raise SystemExit("--initial-delay-seconds must not be negative")
     if args.liveness_path:
-        if not 1 <= args.liveness_period_seconds <= 240:
+        if not 1 <= args.liveness_period_seconds <= 3600:
             raise SystemExit(
-                "--liveness-period-seconds must be between 1 and 240"
+                "--liveness-period-seconds must be between 1 and 3600"
             )
-        if not 1 <= args.liveness_timeout_seconds <= 240:
+        if not 1 <= args.liveness_timeout_seconds <= 3600:
             raise SystemExit(
-                "--liveness-timeout-seconds must be between 1 and 240"
+                "--liveness-timeout-seconds must be between 1 and 3600"
             )
         if args.liveness_timeout_seconds > args.liveness_period_seconds:
             raise SystemExit(
                 "--liveness-timeout-seconds must not exceed "
                 "--liveness-period-seconds"
             )
-        if not 1 <= args.liveness_failure_threshold <= 10:
+        if args.liveness_failure_threshold < 1:
             raise SystemExit(
-                "--liveness-failure-threshold must be between 1 and 10"
+                "--liveness-failure-threshold must be a positive integer"
             )
-        if not 0 <= args.liveness_initial_delay_seconds <= 240:
+        if not 0 <= args.liveness_initial_delay_seconds <= 3600:
             raise SystemExit(
-                "--liveness-initial-delay-seconds must be between 0 and 240"
+                "--liveness-initial-delay-seconds must be between 0 and 3600"
             )
     return args
 

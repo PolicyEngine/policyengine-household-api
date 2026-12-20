@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 import yaml
 
@@ -74,7 +75,10 @@ def test_cloud_run_deploy_failover_deploys_workers_manifest_and_gateway(
         "HOUSEHOLD_FAILOVER_MODAL_CANARY_FUNCTION_NAME": "ping",
         "HOUSEHOLD_FAILOVER_MODAL_CANARY_TIMEOUT_SECONDS": "4",
         "HOUSEHOLD_FAILOVER_MODAL_FAILURE_MIN_COUNT": "10",
-        "HOUSEHOLD_FAILOVER_MODAL_UNCONFIRMED_FAILURE_MIN_COUNT": "20",
+        "HOUSEHOLD_FAILOVER_MODAL_UNCONFIRMED_FAILURE_MIN_COUNT": "15",
+        "HOUSEHOLD_FAILOVER_MODAL_UNCONFIRMED_FAILURE_WINDOW_SECONDS": "300",
+        "HOUSEHOLD_FAILOVER_MODAL_SUSTAINED_FAILURE_SECONDS": "180",
+        "HOUSEHOLD_FAILOVER_MODAL_SUSTAINED_FAILURE_MIN_COUNT": "3",
         "HOUSEHOLD_FAILOVER_MODAL_FAILURE_RATE": "0.5",
         "HOUSEHOLD_FAILOVER_MODAL_FAILURE_WINDOW_SECONDS": "60",
         "HOUSEHOLD_FAILOVER_MODAL_MIN_OPEN_SECONDS": "60",
@@ -165,16 +169,16 @@ def test_cloud_run_deploy_failover_deploys_workers_manifest_and_gateway(
     assert "OTEL_SERVICE_NAME" not in log
     assert "cloud_run_apply_scaling_controls.py" in log
     assert "--scaling-concurrency-target 0.3" in log
-    # Startup probes: applied to both workers and the gateway so a revision
-    # whose app cannot serve HTTP fails the deploy instead of passing on the
-    # default TCP port check.
-    assert log.count("cloud_run_apply_startup_probe.py") == 3
+    # Startup probes: 2 upfront --validate-only checks + 2 worker applies +
+    # 1 gateway apply (which also attaches the gateway livenessProbe).
+    assert log.count("cloud_run_apply_startup_probe.py") == 5
+    assert log.count("--validate-only") == 2
     assert (
         log.count(
             "--path /liveness_check --period-seconds 5 "
             "--timeout-seconds 3 --failure-threshold 60"
         )
-        == 2
+        == 3
     )
     assert (
         log.count(
@@ -183,9 +187,9 @@ def test_cloud_run_deploy_failover_deploys_workers_manifest_and_gateway(
             "--liveness-path /liveness_check --liveness-period-seconds 30 "
             "--liveness-timeout-seconds 5 --liveness-failure-threshold 3"
         )
-        == 1
+        == 2
     )
-    assert log.count("--liveness-path") == 1
+    assert log.count("--liveness-path") == 2
     # 2 worker scaling replaces + 2 worker probe replaces + 1 gateway probe.
     assert log.count("gcloud run services replace") == 5
     assert "--env-vars-file=" in log
@@ -217,6 +221,12 @@ def test_cloud_run_deploy_failover_deploys_workers_manifest_and_gateway(
     assert "HOUSEHOLD_FAILOVER_MODAL_CANARY_TIMEOUT_SECONDS: |-" in log
     assert "HOUSEHOLD_FAILOVER_MODAL_FAILURE_MIN_COUNT: |-" in log
     assert "HOUSEHOLD_FAILOVER_MODAL_UNCONFIRMED_FAILURE_MIN_COUNT: |-" in log
+    assert (
+        "HOUSEHOLD_FAILOVER_MODAL_UNCONFIRMED_FAILURE_WINDOW_SECONDS: |-"
+        in log
+    )
+    assert "HOUSEHOLD_FAILOVER_MODAL_SUSTAINED_FAILURE_SECONDS: |-" in log
+    assert "HOUSEHOLD_FAILOVER_MODAL_SUSTAINED_FAILURE_MIN_COUNT: |-" in log
     assert "HOUSEHOLD_FAILOVER_MODAL_FAILURE_RATE: |-" in log
     assert "HOUSEHOLD_FAILOVER_MODAL_FAILURE_WINDOW_SECONDS: |-" in log
     assert "HOUSEHOLD_FAILOVER_MODAL_MIN_OPEN_SECONDS: |-" in log
@@ -246,6 +256,7 @@ def test_cloud_run_deploy_failover_deploys_workers_manifest_and_gateway(
     gateway_env = yaml.safe_load(
         (tmp_path / "household-api-staging-gateway-env.yaml").read_text()
     )
+    assert gateway_env["WEB_THREADS"] == "40"
     assert gateway_env["HOUSEHOLD_FAILOVER_RATE_LIMIT_ENABLED"] == "false"
     assert gateway_env["HOUSEHOLD_FAILOVER_TRUSTED_PROXY_COUNT"] == "2"
     worker_env = yaml.safe_load(
@@ -885,12 +896,119 @@ def test_cloud_run_deploy_failover_adds_one_password_version_for_both_workers(
         assert value not in result.stderr
 
 
+def test_cloud_run_deploy_failover_rejects_bad_probe_and_thread_config_upfront(
+    tmp_path,
+):
+    log_path = tmp_path / "commands.log"
+    _write_fake_uv(tmp_path, log_path)
+    _write_fake_docker(tmp_path, log_path)
+    _write_fake_gcloud(tmp_path, log_path)
+    _write_fake_curl(tmp_path, log_path)
+
+    base_env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "UV_BIN": str(tmp_path / "uv"),
+        "DOCKER_BIN": str(tmp_path / "docker"),
+        "GCLOUD_BIN": str(tmp_path / "gcloud"),
+        "CURL_BIN": str(tmp_path / "curl"),
+        "MODAL_ENVIRONMENT": "staging",
+        "GOOGLE_CLOUD_PROJECT": "policyengine-test",
+        "HOUSEHOLD_FAILOVER_MANIFEST_BUCKET": "manifest-bucket",
+        "MODAL_TOKEN_ID": "modal-token-id",
+        "MODAL_TOKEN_SECRET": "modal-token-secret",
+        "HOUSEHOLD_CLOUD_RUN_GATEWAY_SERVICE_ACCOUNT": (
+            "household-api-gateway@policyengine-test.iam.gserviceaccount.com"
+        ),
+        "HOUSEHOLD_CLOUD_RUN_WORKER_SERVICE_ACCOUNT": (
+            "household-api-worker@policyengine-test.iam.gserviceaccount.com"
+        ),
+    }
+
+    bad_threads = subprocess.run(
+        ["bash", ".github/scripts/cloud-run-deploy-failover.sh"],
+        capture_output=True,
+        env={
+            **base_env,
+            "HOUSEHOLD_CLOUD_RUN_GATEWAY_CONCURRENCY": "32",
+            "HOUSEHOLD_CLOUD_RUN_GATEWAY_THREADS": "32",
+        },
+        text=True,
+    )
+    assert bad_threads.returncode == 1
+    assert "must be greater than" in bad_threads.stdout
+    assert not log_path.exists()
+
+    bad_probe = subprocess.run(
+        ["bash", ".github/scripts/cloud-run-deploy-failover.sh"],
+        capture_output=True,
+        env={
+            **base_env,
+            "HOUSEHOLD_CLOUD_RUN_GATEWAY_LIVENESS_PERIOD_SECONDS": "10",
+            "HOUSEHOLD_CLOUD_RUN_GATEWAY_LIVENESS_TIMEOUT_SECONDS": "20",
+        },
+        text=True,
+    )
+    assert bad_probe.returncode != 0
+    assert (
+        "--liveness-timeout-seconds must not exceed --liveness-period-seconds"
+        in bad_probe.stderr
+    )
+    log = log_path.read_text()
+    assert "docker " not in log
+    assert "gcloud " not in log
+
+
+def test_release_workflow_propagates_gateway_liveness_and_failover_vars():
+    workflow = yaml.safe_load(
+        Path(".github/workflows/deploy-staged.yml").read_text()
+    )
+    expected_vars = {
+        "HOUSEHOLD_CLOUD_RUN_GATEWAY_THREADS",
+        "HOUSEHOLD_CLOUD_RUN_GATEWAY_LIVENESS_PERIOD_SECONDS",
+        "HOUSEHOLD_CLOUD_RUN_GATEWAY_LIVENESS_TIMEOUT_SECONDS",
+        "HOUSEHOLD_CLOUD_RUN_GATEWAY_LIVENESS_FAILURE_THRESHOLD",
+        "HOUSEHOLD_FAILOVER_MODAL_UNCONFIRMED_FAILURE_MIN_COUNT",
+        "HOUSEHOLD_FAILOVER_MODAL_UNCONFIRMED_FAILURE_WINDOW_SECONDS",
+        "HOUSEHOLD_FAILOVER_MODAL_SUSTAINED_FAILURE_SECONDS",
+        "HOUSEHOLD_FAILOVER_MODAL_SUSTAINED_FAILURE_MIN_COUNT",
+        "HOUSEHOLD_FAILOVER_READINESS_SATURATION_SECONDS",
+        "HOUSEHOLD_FAILOVER_LIVENESS_SATURATION_SECONDS",
+    }
+    for job_name in (
+        "deploy-cloud-run-staging",
+        "deploy-cloud-run-production",
+    ):
+        steps = workflow["jobs"][job_name]["steps"]
+        deploy_step = next(
+            s
+            for s in steps
+            if s.get("name") == "Deploy Cloud Run failover services"
+        )
+        step_env = deploy_step["env"]
+        for key in expected_vars:
+            assert key in step_env, f"{key} missing from {job_name}"
+            assert step_env[key] == f"${{{{ vars.{key} }}}}"
+
+
+def test_gateway_start_script_reserves_probe_threads_and_peer_health_dir():
+    script = Path("gcp/cloud_run/gateway_start.sh").read_text()
+    assert 'WEB_CONCURRENCY="${WEB_CONCURRENCY:-1}"' in script
+    assert 'THREADS="${WEB_THREADS:-40}"' in script
+    assert "HOUSEHOLD_FAILOVER_HEALTH_STATE_DIR" in script
+
+
 def _write_fake_uv(tmp_path: Path, log_path: Path) -> None:
     script = tmp_path / "uv"
     script.write_text(
         f"""#!/usr/bin/env bash
 set -euo pipefail
 echo "uv $*" >> "{log_path}"
+
+if [[ "${{1:-}}" == run && "${{2:-}}" == python && "${{3:-}}" == *cloud_run_apply_startup_probe.py && "$*" == *--validate-only* ]]; then
+  shift 2
+  exec "{sys.executable}" "$@"
+fi
 
 output_tsv=""
 manifest_output=""

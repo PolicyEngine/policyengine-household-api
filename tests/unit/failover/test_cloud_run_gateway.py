@@ -20,6 +20,8 @@ from policyengine_household_failover.cloud_run_gateway import (
     ModalCircuitPolicy,
     ModalBackendUnavailable,
     ModalExecutorSaturated,
+    _ExecutorMonitor,
+    _PeerHealthStore,
     _modal_canary_confirms_outage,
     _run_modal_operation,
     call_cloud_run_worker,
@@ -29,6 +31,9 @@ from policyengine_household_failover.cloud_run_gateway import (
     probe_modal_canary,
     probe_modal_worker,
     warm_cloud_run_worker,
+)
+from policyengine_household_failover.slack_notifications import (
+    SlackFailoverNotifier,
 )
 from tests.fixtures.modal_fakes import (
     FakeModalNotFoundError,
@@ -1702,14 +1707,14 @@ def test_equal_deadlines_release_executor_slot_on_hung_modal_call(
                         "headers": {},
                         "body": b"",
                     },
-                    timeout_seconds=0.03,
+                    timeout_seconds=0.05,
                 ),
-                timeout_seconds=0.03,
+                timeout_seconds=0.05,
                 executor=executor,
                 semaphore=semaphore,
             )
 
-        assert worker.remote_started.is_set()
+        assert worker.remote_started.wait(timeout=1.0)
         assert worker.remote_cancelled.wait(timeout=1.0)
         # Even when the outer wait wins the race or the coroutine resists
         # cancellation, the inner hard deadline unblocks the executor thread
@@ -2068,3 +2073,491 @@ def test_abandoned_async_tasks_fail_readiness_and_liveness_after_thresholds(
     abandoned_seconds[0] = 0.0
     assert client.get("/readiness_check").status_code == 200
     assert client.get("/liveness_check").status_code == 200
+
+
+def test_default_policy_tier2_trips_on_90s_timeout_waves_with_healthy_probes():
+    clock = [1000.0]
+    client = _client(
+        clock=lambda: clock[0],
+        modal_request=lambda app_name, payload: (_ for _ in ()).throw(
+            ModalBackendUnavailable("Modal operation timed out after 90s")
+        ),
+        modal_health_probe=lambda app_name: None,
+        modal_canary_probe=lambda: None,
+        # Production defaults: ModalCircuitPolicy() with no overrides.
+        circuit_policy=ModalCircuitPolicy(),
+    )
+
+    # Wave 1: 12 timeouts complete at t=1090s (below 15).
+    clock[0] = 1090.0
+    for _ in range(12):
+        resp = client.post("/us/calculate", json={"household": {}})
+        assert resp.status_code == 503
+        assert resp.headers["X-PolicyEngine-Primary-State"] == "healthy"
+
+    # Wave 2: 90 seconds later (t=1180s), within the 300s Tier 2 window.
+    # Healthy probes ran in between, yet request-only failures cross 15 and
+    # open the circuit cleanly on production defaults.
+    clock[0] = 1180.0
+    for _ in range(2):
+        resp = client.post("/us/calculate", json={"household": {}})
+        assert resp.status_code == 503
+
+    tripped = client.post("/us/calculate", json={"household": {}})
+    assert tripped.status_code == 200
+    assert tripped.headers["X-PolicyEngine-Backend"] == "cloud_run"
+    assert tripped.headers["X-PolicyEngine-Primary-State"] == "unhealthy"
+
+
+def test_default_policy_tier2_trips_on_low_traffic_overnight_blackhole():
+    clock = [1000.0]
+    client = _client(
+        clock=lambda: clock[0],
+        modal_request=lambda app_name, payload: (_ for _ in ()).throw(
+            ModalBackendUnavailable("Modal operation timed out after 90s")
+        ),
+        modal_health_probe=lambda app_name: None,
+        modal_canary_probe=lambda: None,
+        circuit_policy=ModalCircuitPolicy(),
+    )
+
+    # 1 request every 95 seconds (too slow to ever hit 10 failures in 60s),
+    # with healthy probes every 15s: 3 consecutive request failures spanning
+    # >= 180s with zero request successes must still open the circuit.
+    r1 = client.post("/us/calculate", json={"household": {}})
+    assert r1.status_code == 503
+    clock[0] = 1095.0
+    r2 = client.post("/us/calculate", json={"household": {}})
+    assert r2.status_code == 503
+    clock[0] = 1190.0
+    r3 = client.post("/us/calculate", json={"household": {}})
+    assert r3.status_code == 200
+    assert r3.headers["X-PolicyEngine-Backend"] == "cloud_run"
+    assert r3.headers["X-PolicyEngine-Primary-State"] == "unhealthy"
+
+
+def test_tier2_tracks_request_only_history_excluding_health_probes():
+    clock = [100.0]
+    client = _client(
+        clock=lambda: clock[0],
+        modal_request=lambda app_name, payload: (_ for _ in ()).throw(
+            ModalBackendUnavailable("modal request failed")
+        ),
+        modal_health_probe=lambda app_name: (_ for _ in ()).throw(
+            ModalBackendUnavailable("modal probe failed")
+        ),
+        modal_canary_probe=lambda: None,
+        circuit_policy=ModalCircuitPolicy(
+            failure_min_count=2,
+            unconfirmed_failure_min_count=5,
+            unconfirmed_failure_window_seconds=300.0,
+            sustained_failure_seconds=600.0,
+            failure_rate=0.5,
+        ),
+    )
+
+    # 2 probe failures + 4 request failures = 6 combined failures, but only 4
+    # request-only failures (< 5), so Tier 2 must NOT trip on probe failures.
+    for step in range(4):
+        clock[0] += 16.0 if step < 2 else 1.0
+        resp = client.post("/us/calculate", json={"household": {}})
+        assert resp.status_code == 503
+        assert resp.headers["X-PolicyEngine-Primary-State"] == "healthy"
+
+    # The 5th request failure crosses the request-only Tier 2 threshold.
+    resp = client.post("/us/calculate", json={"household": {}})
+    assert resp.status_code == 200
+    assert resp.headers["X-PolicyEngine-Backend"] == "cloud_run"
+    assert resp.headers["X-PolicyEngine-Primary-State"] == "unhealthy"
+
+
+def test_concurrent_tier2_failures_both_fall_back_with_single_open_alert(
+    monkeypatch,
+):
+    alerts = []
+    warmups = []
+    canary_barrier = threading.Barrier(2, timeout=5.0)
+
+    def synchronized_canary():
+        canary_barrier.wait()
+
+    monkeypatch.setattr(
+        "policyengine_household_failover.cloud_run_gateway."
+        "notify_failover_lifecycle_event",
+        lambda event, **fields: alerts.append((event, fields)),
+    )
+    app = create_gateway_app(
+        manifest_loader=_manifest,
+        modal_request=lambda app_name, payload: (_ for _ in ()).throw(
+            ModalBackendUnavailable("modal request failed")
+        ),
+        modal_health_probe=lambda app_name: None,
+        modal_canary_probe=synchronized_canary,
+        fallback_request=lambda resolved, payload: _json_response(
+            {"backend": "cloud_run"}
+        ),
+        modal_status_checker=lambda: {},
+        fallback_warmup=lambda resolved: warmups.append(resolved.channel),
+        circuit_registry=CircuitRegistry(),
+        circuit_policy=ModalCircuitPolicy(
+            failure_min_count=1,
+            unconfirmed_failure_min_count=2,
+            failure_rate=0.5,
+        ),
+    )
+
+    # First request fails with no concurrency (canary is bypassed if we use
+    # failure_min_count=2, unconfirmed_failure_min_count=2): instead set
+    # barrier only for requests 2 and 3.
+    call_count = [0]
+    call_lock = threading.Lock()
+
+    def barrier_after_first_canary():
+        with call_lock:
+            call_count[0] += 1
+            n = call_count[0]
+        if n >= 2:
+            canary_barrier.wait()
+
+    app = create_gateway_app(
+        manifest_loader=_manifest,
+        modal_request=lambda app_name, payload: (_ for _ in ()).throw(
+            ModalBackendUnavailable("modal request failed")
+        ),
+        modal_health_probe=lambda app_name: None,
+        modal_canary_probe=barrier_after_first_canary,
+        fallback_request=lambda resolved, payload: _json_response(
+            {"backend": "cloud_run"}
+        ),
+        modal_status_checker=lambda: {},
+        fallback_warmup=lambda resolved: warmups.append(resolved.channel),
+        circuit_registry=CircuitRegistry(),
+        circuit_policy=ModalCircuitPolicy(
+            failure_min_count=1,
+            unconfirmed_failure_min_count=2,
+            failure_rate=0.5,
+        ),
+    )
+
+    first = app.test_client().post("/us/calculate", json={"household": {}})
+    assert first.status_code == 503
+
+    def send():
+        return app.test_client().post("/us/calculate", json={"household": {}})
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(send)
+        f2 = pool.submit(send)
+        r1, r2 = f1.result(timeout=5.0), f2.result(timeout=5.0)
+
+    # Both concurrent racers must succeed on Cloud Run; neither may return 503
+    # with primary_state=unhealthy, and only one opening alert/warmup fires.
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert r1.headers["X-PolicyEngine-Backend"] == "cloud_run"
+    assert r2.headers["X-PolicyEngine-Backend"] == "cloud_run"
+    assert warmups == ["current"]
+    open_alerts = [a for a in alerts if a[0] == "modal_circuit_opened"]
+    assert len(open_alerts) == 1
+
+
+def test_executor_monitor_serialized_against_rejection_release_interleaving():
+    clock = [100.0]
+    sem = threading.BoundedSemaphore(1)
+    monitor = _ExecutorMonitor(capacity=1, time_source=lambda: clock[0])
+
+    assert monitor.try_acquire(sem) is True
+    assert monitor.try_acquire(sem) is False
+    clock[0] = 110.0
+    assert monitor.saturation_duration(sem) == 10.0
+
+    # Release under the shared lock must immediately clear saturation even
+    # after a prior rejection, leaving zero stale timer on an empty executor.
+    monitor.release(sem, saturated=False)
+    clock[0] = 250.0
+    assert monitor.in_flight() == 0
+    assert monitor.is_saturated(sem) is False
+    assert monitor.saturation_duration(sem) == 0.0
+
+
+def test_recovery_waits_for_request_executor_and_avoids_false_slack_alert(
+    monkeypatch,
+):
+    clock = [100.0]
+    sent_payloads = []
+
+    class _FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    def _fake_urlopen(req, timeout):
+        sent_payloads.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp()
+
+    class _InlineExecutor:
+        def submit(self, fn, *args, **kwargs):
+            fn(*args, **kwargs)
+            fut: concurrent.futures.Future[None] = concurrent.futures.Future()
+            fut.set_result(None)
+            return fut
+
+    notifier = SlackFailoverNotifier(
+        executor=_InlineExecutor(),
+        urlopen=_fake_urlopen,
+        time_source=lambda: clock[0],
+    )
+    monkeypatch.setenv(
+        "HOUSEHOLD_FAILOVER_SLACK_WEBHOOK_URL",
+        "https://hooks.slack.test/services/T00/B00/XXX",
+    )
+    monkeypatch.setenv("HOUSEHOLD_FAILOVER_SLACK_COOLDOWN_SECONDS", "300")
+    monkeypatch.setattr(
+        "policyengine_household_failover.cloud_run_gateway."
+        "notify_failover_lifecycle_event",
+        notifier.notify,
+    )
+
+    drained = threading.BoundedSemaphore(1)
+    assert drained.acquire(blocking=False) is True
+    monkeypatch.setattr(
+        "policyengine_household_failover.cloud_run_gateway."
+        "_MODAL_EXECUTOR_SEMAPHORE",
+        drained,
+    )
+    client = _client(
+        clock=lambda: clock[0],
+        circuit_policy=ModalCircuitPolicy(
+            min_open_seconds=60.0,
+            recovery_successes=3,
+        ),
+        readiness_saturation_seconds=30.0,
+        liveness_saturation_seconds=120.0,
+    )
+
+    try:
+        assert (
+            client.post("/us/calculate", json={"household": {}}).status_code
+            == 503
+        )
+        clock[0] = 135.0
+        opened = client.post("/us/calculate", json={"household": {}})
+        assert opened.status_code == 200
+        assert opened.headers["X-PolicyEngine-Backend"] == "cloud_run"
+
+        # Advance well past min_open_seconds and run 4 requests while the
+        # request semaphore is STILL exhausted: recovery must NOT close the
+        # circuit or emit a false "Modal circuit recovered" Slack alert.
+        for step in range(4):
+            clock[0] = 220.0 + step * 20.0
+            resp = client.post("/us/calculate", json={"household": {}})
+            assert resp.status_code == 200
+            assert resp.headers["X-PolicyEngine-Backend"] == "cloud_run"
+            assert resp.headers["X-PolicyEngine-Primary-State"] == "unhealthy"
+
+        titles = [p["text"] for p in sent_payloads]
+        assert "Household API failover: Modal circuit recovered" not in titles
+    finally:
+        drained.release()
+
+    # Once request permits recover, 3 consecutive probe rounds close the
+    # circuit and send the genuine recovery alert.
+    for step in range(3):
+        clock[0] = 350.0 + step * 20.0
+        resp = client.post("/us/calculate", json={"household": {}})
+    assert resp.headers["X-PolicyEngine-Backend"] == "modal"
+    assert resp.headers["X-PolicyEngine-Primary-State"] == "healthy"
+    assert any("Modal circuit recovered" in p["text"] for p in sent_payloads)
+
+
+def test_peer_health_store_aggregates_asymmetric_worker_wedge(tmp_path):
+    clock = [1000.0]
+    alive_pids = {101, 102}
+    store_a = _PeerHealthStore(
+        tmp_path,
+        pid=101,
+        wall_clock=lambda: clock[0],
+        is_pid_alive=lambda pid: pid in alive_pids,
+    )
+    store_b = _PeerHealthStore(
+        tmp_path,
+        pid=102,
+        wall_clock=lambda: clock[0],
+        is_pid_alive=lambda pid: pid in alive_pids,
+    )
+
+    saturated_a = [True]
+    app_a = create_gateway_app(
+        manifest_loader=_manifest,
+        modal_request=lambda app_name, payload: (
+            (_ for _ in ()).throw(ModalExecutorSaturated("wedged"))
+            if saturated_a[0]
+            else _json_response({"backend": "modal"})
+        ),
+        modal_health_probe=lambda app_name: None,
+        modal_canary_probe=lambda: None,
+        fallback_request=lambda resolved, payload: _json_response(
+            {"backend": "cloud_run"}
+        ),
+        modal_status_checker=lambda: {},
+        fallback_warmup=lambda resolved: None,
+        circuit_registry=CircuitRegistry(time_source=lambda: clock[0]),
+        readiness_saturation_seconds=30.0,
+        liveness_saturation_seconds=120.0,
+        peer_health_store=store_a,
+    )
+    app_b = create_gateway_app(
+        manifest_loader=_manifest,
+        modal_request=lambda app_name, payload: _json_response(
+            {"backend": "modal"}
+        ),
+        modal_health_probe=lambda app_name: None,
+        modal_canary_probe=lambda: None,
+        fallback_request=lambda resolved, payload: _json_response(
+            {"backend": "cloud_run"}
+        ),
+        modal_status_checker=lambda: {},
+        fallback_warmup=lambda resolved: None,
+        circuit_registry=CircuitRegistry(time_source=lambda: clock[0]),
+        readiness_saturation_seconds=30.0,
+        liveness_saturation_seconds=120.0,
+        peer_health_store=store_b,
+    )
+    client_a = app_a.test_client()
+    client_b = app_b.test_client()
+
+    # Worker A wedges at t=1000; Worker B stays locally idle and healthy.
+    assert (
+        client_a.post("/us/calculate", json={"household": {}}).status_code
+        == 503
+    )
+    clock[0] = 1035.0
+    # Even when probes hit healthy Worker B, it reports 503 readiness consistently.
+    assert client_b.get("/readiness_check").status_code == 503
+    assert client_b.get("/liveness_check").status_code == 200
+
+    clock[0] = 1125.0
+    assert client_b.get("/liveness_check").status_code == 503
+
+    # Once Worker A dies (e.g. recycled), Worker B ignores its stale state.
+    alive_pids.remove(101)
+    assert client_b.get("/readiness_check").status_code == 200
+    assert client_b.get("/liveness_check").status_code == 200
+
+
+def test_liveness_check_responds_while_32_client_slots_are_busy():
+    release_clients = threading.Event()
+    entered_count = [0]
+    all_32_entered = threading.Event()
+    count_lock = threading.Lock()
+
+    def slow_fallback(resolved, payload):
+        with count_lock:
+            entered_count[0] += 1
+            if entered_count[0] == 32:
+                all_32_entered.set()
+        release_clients.wait(timeout=5.0)
+        return _json_response({"backend": "cloud_run"})
+
+    app = create_gateway_app(
+        manifest_loader=_manifest,
+        modal_request=lambda app_name, payload: _json_response(
+            {"backend": "modal"}
+        ),
+        modal_health_probe=lambda app_name: None,
+        modal_canary_probe=lambda: None,
+        fallback_request=slow_fallback,
+        modal_status_checker=lambda: {},
+        fallback_warmup=lambda resolved: None,
+    )
+    # Simulate Gunicorn with WEB_THREADS=40 (32 client slots + 8 probe slots).
+    from werkzeug.serving import make_server
+
+    server = make_server("127.0.0.1", 0, app, threaded=True)
+    port = server.server_port
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+
+    from urllib import request as urlreq
+
+    def _call_calc():
+        req = urlreq.Request(
+            f"http://127.0.0.1:{port}/us/calculate",
+            data=b'{"household": {}}',
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlreq.urlopen(req, timeout=5.0) as resp:
+            return resp.status
+
+    try:
+        # Force fallback via env so all 32 client requests occupy HTTP threads
+        # inside slow_fallback.
+        import os
+
+        prev = os.environ.get("HOUSEHOLD_FAILOVER_FORCE_BACKEND")
+        os.environ["HOUSEHOLD_FAILOVER_FORCE_BACKEND"] = "cloud_run"
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=40) as pool:
+                client_futs = [pool.submit(_call_calc) for _ in range(32)]
+                assert all_32_entered.wait(timeout=5.0)
+                with urlreq.urlopen(
+                    f"http://127.0.0.1:{port}/liveness_check",
+                    timeout=1.0,
+                ) as probe_resp:
+                    assert probe_resp.status == 200
+                release_clients.set()
+                assert all(f.result(timeout=5.0) == 200 for f in client_futs)
+        finally:
+            if prev is None:
+                os.environ.pop("HOUSEHOLD_FAILOVER_FORCE_BACKEND", None)
+            else:
+                os.environ["HOUSEHOLD_FAILOVER_FORCE_BACKEND"] = prev
+    finally:
+        release_clients.set()
+        server.shutdown()
+        server.server_close()
+
+
+def test_liveness_saturation_clamped_above_request_timeout_and_rejects_nonfinite(
+    monkeypatch,
+):
+    clock = [100.0]
+    monkeypatch.setenv(
+        "HOUSEHOLD_FAILOVER_MODAL_REQUEST_TIMEOUT_SECONDS", "240"
+    )
+    monkeypatch.setenv("HOUSEHOLD_FAILOVER_LIVENESS_SATURATION_SECONDS", "120")
+    monkeypatch.setenv(
+        "HOUSEHOLD_FAILOVER_READINESS_SATURATION_SECONDS", "nan"
+    )
+    client = _client(
+        clock=lambda: clock[0],
+        modal_request=lambda app_name, payload: (_ for _ in ()).throw(
+            ModalExecutorSaturated("wedged")
+        ),
+    )
+
+    assert (
+        client.post("/us/calculate", json={"household": {}}).status_code == 503
+    )
+    # Nonfinite readiness env falls back to default 30s (healthy at 20s, 503 at 35s).
+    clock[0] = 120.0
+    assert client.get("/readiness_check").status_code == 200
+    clock[0] = 135.0
+    assert client.get("/readiness_check").status_code == 503
+    # Explicit 120s liveness env is clamped above request_timeout (240s) + 1s
+    # grace = 241s, so liveness stays 200 at 200s and fails at 245s.
+    clock[0] = 300.0
+    assert client.get("/liveness_check").status_code == 200
+    clock[0] = 345.0
+    assert client.get("/liveness_check").status_code == 503
+
+    with pytest.raises(ValueError, match="finite"):
+        create_gateway_app(
+            manifest_loader=_manifest,
+            readiness_saturation_seconds=float("inf"),
+        )

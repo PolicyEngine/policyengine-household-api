@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Coroutine
 import concurrent.futures
+import math
 import os
 import threading
 import time
@@ -37,9 +38,10 @@ HOP_BY_HOP_RESPONSE_HEADERS = {
 # abandons the task and unblocks its executor thread.
 MODAL_CANCELLATION_GRACE_SECONDS = 1.0
 MODAL_MIN_CANCELLATION_GRACE_SECONDS = 0.02
+_monotonic = time.monotonic
 
 
-def _default_cancellation_grace_seconds(timeout_seconds: float) -> float:
+def default_cancellation_grace_seconds(timeout_seconds: float) -> float:
     return min(
         MODAL_CANCELLATION_GRACE_SECONDS,
         max(MODAL_MIN_CANCELLATION_GRACE_SECONDS, timeout_seconds * 0.1),
@@ -50,10 +52,19 @@ class _ModalAsyncRunner:
     """Run timed Modal calls on one lazily created process-local event loop.
 
     Cooperative ``asyncio.timeout()`` cancels a hung Modal coroutine, but
-    Modal's synchronicity bridge awaits underlying cancellation cleanup. If the
-    Modal transport or synchronization loop is wedged and resists cancellation,
-    the caller thread must still unblock after a bounded grace period so the
-    gateway's executor threads and semaphore permits cannot leak permanently.
+    Modal's synchronicity bridge awaits underlying SDK cancellation cleanup.
+    If the Modal transport or synchronization loop is wedged and resists
+    cancellation, the caller thread must still unblock after a bounded grace
+    period so the gateway's executor threads and semaphore permits cannot leak
+    permanently.
+
+    When the caller unblocks at ``timeout + grace``, the runner intentionally
+    does NOT send a second ``task.cancel()`` to an already-started task:
+    ``asyncio.timeout()`` already initiated cancellation, and a second
+    cancellation would interrupt Modal's synchronicity cleanup wait and hide
+    still-stuck SDK work. Instead, the runner keeps a strong reference to each
+    abandoned task with its own abandonment timestamp until the underlying
+    work genuinely finishes.
     """
 
     def __init__(
@@ -65,10 +76,38 @@ class _ModalAsyncRunner:
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
-        self._owner_pid: int | None = None
+        self._owner_pid: int = os.getpid()
         self._abandoned_lock = threading.Lock()
-        self._active_abandoned_count = 0
-        self._abandoned_since: float | None = None
+        self._abandoned_entries: dict[object, float] = {}
+        self._strong_tasks: set[asyncio.Task[Any]] = set()
+        if hasattr(os, "register_at_fork"):
+            os.register_at_fork(after_in_child=self._reset_after_fork)
+
+    def _reset_after_fork(self) -> None:
+        self._lock = threading.Lock()
+        self._loop = None
+        self._thread = None
+        self._owner_pid = os.getpid()
+        self._abandoned_lock = threading.Lock()
+        self._abandoned_entries = {}
+        self._strong_tasks = set()
+
+    def close(self, *, timeout_seconds: float = 2.0) -> None:
+        """Stop the background event-loop thread cleanly (primarily for tests)."""
+        with self._lock:
+            loop = self._loop
+            thread = self._thread
+            self._loop = None
+            self._thread = None
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except RuntimeError:
+                pass
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout_seconds)
+        if loop is not None and not loop.is_closed() and not loop.is_running():
+            loop.close()
 
     def run(
         self,
@@ -78,22 +117,50 @@ class _ModalAsyncRunner:
         cancellation_grace_seconds: float | None = None,
     ) -> Any:
         grace = (
-            _default_cancellation_grace_seconds(timeout_seconds)
+            default_cancellation_grace_seconds(timeout_seconds)
             if cancellation_grace_seconds is None
             else max(cancellation_grace_seconds, 0.0)
         )
         hard_timeout = timeout_seconds + grace
-        loop = self._get_loop()
+        started_monotonic = time.monotonic()
+        soft_deadline = started_monotonic + timeout_seconds
+        hard_deadline = started_monotonic + hard_timeout
+
+        try:
+            loop = self._get_loop(deadline=hard_deadline)
+        except BaseException:
+            coroutine.close()
+            raise
+
         result_future: concurrent.futures.Future[Any] = (
             concurrent.futures.Future()
         )
+        done_event = threading.Event()
         state_lock = threading.Lock()
         abandoned = False
         task_done = False
-        task_ref: asyncio.Task[Any] | None = None
+        token = object()
+
+        async def _run_with_timeout() -> Any:
+            with state_lock:
+                already_abandoned = abandoned
+            if already_abandoned:
+                coroutine.close()
+                raise TimeoutError(
+                    f"Modal call timed out before starting ({timeout_seconds:g}s)"
+                )
+            remaining_soft = soft_deadline - time.monotonic()
+            if remaining_soft <= 0:
+                coroutine.close()
+                raise TimeoutError(
+                    f"Modal call timed out after {timeout_seconds:g}s"
+                )
+            async with asyncio.timeout(remaining_soft):
+                return await coroutine
 
         def _on_task_done(done_task: asyncio.Task[Any]) -> None:
             nonlocal task_done
+            self._strong_tasks.discard(done_task)
             if not result_future.done():
                 if done_task.cancelled():
                     result_future.cancel()
@@ -110,16 +177,17 @@ class _ModalAsyncRunner:
                     done_task.exception()
                 except BaseException:
                     pass
+            done_event.set()
             with state_lock:
                 if task_done:
                     return
                 task_done = True
                 was_abandoned = abandoned
             if was_abandoned:
-                self._record_abandoned_finish()
+                self._record_abandoned_finish(token)
 
         def _start_on_loop() -> None:
-            nonlocal task_done, task_ref
+            nonlocal task_done
             with state_lock:
                 if abandoned:
                     task_done = True
@@ -128,63 +196,58 @@ class _ModalAsyncRunner:
                 else:
                     should_finish = False
             if should_finish:
-                self._record_abandoned_finish()
+                done_event.set()
+                self._record_abandoned_finish(token)
                 return
-            task = loop.create_task(coroutine)
+            task = loop.create_task(_run_with_timeout())
+            self._strong_tasks.add(task)
             task.add_done_callback(_on_task_done)
-            with state_lock:
-                task_ref = task
-                cancel_now = abandoned
-            if cancel_now:
-                task.cancel()
 
         try:
             loop.call_soon_threadsafe(_start_on_loop)
         except BaseException:
             coroutine.close()
             raise
-        try:
-            return result_future.result(timeout=hard_timeout)
-        except concurrent.futures.TimeoutError as exc:
+
+        remaining_hard = max(0.0, hard_deadline - time.monotonic())
+        if not done_event.wait(timeout=remaining_hard):
             with state_lock:
                 if not task_done:
                     abandoned = True
-                    self._record_abandoned_start()
-                task_to_cancel = task_ref
-            if task_to_cancel is not None:
-                try:
-                    loop.call_soon_threadsafe(task_to_cancel.cancel)
-                except RuntimeError:
-                    pass
-            raise TimeoutError(
-                f"Modal call did not unwind within {hard_timeout:g}s"
-            ) from exc
+                    self._record_abandoned_start(token)
+                    still_running = True
+                else:
+                    still_running = False
+            if still_running:
+                raise TimeoutError(
+                    f"Modal call did not unwind within {hard_timeout:g}s"
+                )
+
+        # Wait completed (not a hard-deadline abandonment): propagate the
+        # coroutine's own result or exception (including cooperative
+        # TimeoutError) without misclassifying it as an abandoned hang.
+        return result_future.result()
 
     def abandoned_call_count(self) -> int:
         with self._abandoned_lock:
-            return self._active_abandoned_count
+            return len(self._abandoned_entries)
 
     def abandoned_duration(self) -> float:
         with self._abandoned_lock:
-            if self._abandoned_since is None:
+            if not self._abandoned_entries:
                 return 0.0
-            return max(0.0, self._time() - self._abandoned_since)
+            oldest = min(self._abandoned_entries.values())
+            return max(0.0, self._time() - oldest)
 
-    def _record_abandoned_start(self) -> None:
+    def _record_abandoned_start(self, token: object) -> None:
         with self._abandoned_lock:
-            if self._active_abandoned_count == 0:
-                self._abandoned_since = self._time()
-            self._active_abandoned_count += 1
+            self._abandoned_entries[token] = self._time()
 
-    def _record_abandoned_finish(self) -> None:
+    def _record_abandoned_finish(self, token: object) -> None:
         with self._abandoned_lock:
-            self._active_abandoned_count = max(
-                0, self._active_abandoned_count - 1
-            )
-            if self._active_abandoned_count == 0:
-                self._abandoned_since = None
+            self._abandoned_entries.pop(token, None)
 
-    def _get_loop(self) -> asyncio.AbstractEventLoop:
+    def _get_loop(self, *, deadline: float) -> asyncio.AbstractEventLoop:
         current_pid = os.getpid()
         with self._lock:
             if (
@@ -192,15 +255,29 @@ class _ModalAsyncRunner:
                 and self._thread is not None
                 and self._thread.is_alive()
                 and self._loop is not None
+                and not self._loop.is_closed()
             ):
                 return self._loop
 
-            loop = asyncio.new_event_loop()
             started = threading.Event()
+            init_aborted = threading.Event()
+            startup_error: list[BaseException] = []
+            created_loop: list[asyncio.AbstractEventLoop] = []
 
             def run_loop() -> None:
-                asyncio.set_event_loop(loop)
+                loop: asyncio.AbstractEventLoop | None = None
+                try:
+                    loop = asyncio.new_event_loop()
+                    asyncio.set_event_loop(loop)
+                    created_loop.append(loop)
+                except BaseException as exc:
+                    startup_error.append(exc)
+                    started.set()
+                    return
                 started.set()
+                if init_aborted.is_set():
+                    loop.close()
+                    return
                 loop.run_forever()
 
             thread = threading.Thread(
@@ -208,14 +285,22 @@ class _ModalAsyncRunner:
                 name="household-modal-async",
                 daemon=True,
             )
+            thread.start()
+            remaining = max(0.0, deadline - time.monotonic())
+            if not started.wait(timeout=remaining):
+                init_aborted.set()
+                raise TimeoutError(
+                    "Modal async event loop did not start before deadline"
+                )
+            if startup_error:
+                raise startup_error[0]
+            loop = created_loop[0]
             self._loop = loop
             self._thread = thread
             self._owner_pid = current_pid
             with self._abandoned_lock:
-                self._active_abandoned_count = 0
-                self._abandoned_since = None
-            thread.start()
-            started.wait()
+                self._abandoned_entries.clear()
+            self._strong_tasks.clear()
             return loop
 
 
@@ -313,9 +398,7 @@ def call_modal_worker_dispatch(
     if environment_name:
         lookup_kwargs["environment_name"] = environment_name
     deadline = (
-        time.monotonic() + timeout_seconds
-        if timeout_seconds is not None
-        else None
+        _monotonic() + timeout_seconds if timeout_seconds is not None else None
     )
 
     try:
@@ -332,9 +415,11 @@ def call_modal_worker_dispatch(
                 timeout_seconds,
             )
     except modal.exception.NotFoundError:
-        remaining = (
-            deadline - time.monotonic() if deadline is not None else None
-        )
+        remaining = deadline - _monotonic() if deadline is not None else None
+        if remaining is not None and remaining <= 0:
+            raise TimeoutError(
+                f"Modal call timed out after {timeout_seconds:g}s"
+            )
         with segment(SegmentName.MODAL_WORKER_LOOKUP, backend="modal"):
             worker_function = modal.Function.from_name(
                 app_name,
@@ -372,31 +457,26 @@ def call_modal_function(
 
     When ``timeout_seconds`` is set, runs Modal's canonical ``remote.aio()``
     inside ``asyncio.timeout()`` on the process-local async runner, backed by
-    a hard synchronous ``future.result()`` deadline so a hung control-plane
-    connection or cancellation-resistant synchronicity bridge cannot block
-    the calling thread indefinitely.
+    a hard synchronous wait deadline so a hung control-plane connection or
+    cancellation-resistant synchronicity bridge cannot block the calling
+    thread indefinitely.
     """
     if timeout_seconds is None:
         return function.remote(*args, **kwargs)
+    if not math.isfinite(timeout_seconds):
+        raise ValueError("timeout_seconds must be finite")
     if timeout_seconds <= 0:
         raise TimeoutError(f"Modal call timed out after {timeout_seconds:g}s")
     return _MODAL_ASYNC_RUNNER.run(
-        _call_modal_function_with_timeout(
-            function,
-            args,
-            kwargs,
-            timeout_seconds,
-        ),
+        _call_modal_function_async(function, args, kwargs),
         timeout_seconds=timeout_seconds,
         cancellation_grace_seconds=cancellation_grace_seconds,
     )
 
 
-async def _call_modal_function_with_timeout(
+async def _call_modal_function_async(
     function: Any,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
-    timeout_seconds: float,
 ) -> Any:
-    async with asyncio.timeout(timeout_seconds):
-        return await function.remote.aio(*args, **kwargs)
+    return await function.remote.aio(*args, **kwargs)
