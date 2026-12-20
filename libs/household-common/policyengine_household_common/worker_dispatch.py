@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from typing import Any, NotRequired, TypedDict
+import weakref
 
 from policyengine_household_common.observability.segments import SegmentName
 from policyengine_household_common.routing_metadata import (
@@ -79,9 +80,17 @@ class _ModalAsyncRunner:
         self._owner_pid: int = os.getpid()
         self._abandoned_lock = threading.Lock()
         self._abandoned_entries: dict[object, float] = {}
+        self._abandoned_listeners: list[weakref.ref[Callable[[], None]]] = []
         self._strong_tasks: set[asyncio.Task[Any]] = set()
         if hasattr(os, "register_at_fork"):
-            os.register_at_fork(after_in_child=self._reset_after_fork)
+            runner_ref = weakref.ref(self)
+
+            def _after_fork() -> None:
+                runner = runner_ref()
+                if runner is not None:
+                    runner._reset_after_fork()
+
+            os.register_at_fork(after_in_child=_after_fork)
 
     def _reset_after_fork(self) -> None:
         self._lock = threading.Lock()
@@ -91,6 +100,37 @@ class _ModalAsyncRunner:
         self._abandoned_lock = threading.Lock()
         self._abandoned_entries = {}
         self._strong_tasks = set()
+
+    def add_abandoned_listener(self, callback: Callable[[], None]) -> None:
+        """Register a weak listener invoked when abandonment state changes."""
+        ref = (
+            weakref.WeakMethod(callback)
+            if hasattr(callback, "__self__")
+            else weakref.ref(callback)
+        )
+        with self._abandoned_lock:
+            self._abandoned_listeners = [
+                existing
+                for existing in self._abandoned_listeners
+                if existing() is not None
+            ]
+            self._abandoned_listeners.append(ref)
+
+    def _notify_abandoned_listeners(self) -> None:
+        with self._abandoned_lock:
+            callbacks: list[Callable[[], None]] = []
+            live: list[weakref.ref[Callable[[], None]]] = []
+            for ref in self._abandoned_listeners:
+                cb = ref()
+                if cb is not None:
+                    live.append(ref)
+                    callbacks.append(cb)
+            self._abandoned_listeners = live
+        for cb in callbacks:
+            try:
+                cb()
+            except Exception:
+                pass
 
     def close(self, *, timeout_seconds: float = 2.0) -> None:
         """Stop the background event-loop thread cleanly (primarily for tests)."""
@@ -232,20 +272,27 @@ class _ModalAsyncRunner:
         with self._abandoned_lock:
             return len(self._abandoned_entries)
 
-    def abandoned_duration(self) -> float:
+    def abandoned_elapsed(self) -> float | None:
         with self._abandoned_lock:
             if not self._abandoned_entries:
-                return 0.0
+                return None
             oldest = min(self._abandoned_entries.values())
             return max(0.0, self._time() - oldest)
+
+    def abandoned_duration(self) -> float:
+        elapsed = self.abandoned_elapsed()
+        return 0.0 if elapsed is None else elapsed
 
     def _record_abandoned_start(self, token: object) -> None:
         with self._abandoned_lock:
             self._abandoned_entries[token] = self._time()
+        self._notify_abandoned_listeners()
 
     def _record_abandoned_finish(self, token: object) -> None:
         with self._abandoned_lock:
-            self._abandoned_entries.pop(token, None)
+            removed = self._abandoned_entries.pop(token, None) is not None
+        if removed:
+            self._notify_abandoned_listeners()
 
     def _get_loop(self, *, deadline: float) -> asyncio.AbstractEventLoop:
         current_pid = os.getpid()
@@ -307,9 +354,21 @@ class _ModalAsyncRunner:
 _MODAL_ASYNC_RUNNER = _ModalAsyncRunner()
 
 
+def modal_async_abandoned_elapsed() -> float | None:
+    """Return elapsed seconds of oldest unfinished abandoned call, or None."""
+    return _MODAL_ASYNC_RUNNER.abandoned_elapsed()
+
+
 def modal_async_abandoned_duration() -> float:
     """Return how long unfinished abandoned Modal async calls have persisted."""
     return _MODAL_ASYNC_RUNNER.abandoned_duration()
+
+
+def register_modal_abandonment_listener(
+    callback: Callable[[], None],
+) -> None:
+    """Register a weak callback fired when Modal async abandonment changes."""
+    _MODAL_ASYNC_RUNNER.add_abandoned_listener(callback)
 
 
 class WorkerRequest(TypedDict):
@@ -394,6 +453,8 @@ def call_modal_worker_dispatch(
     """
     import modal
 
+    if timeout_seconds is not None and not math.isfinite(timeout_seconds):
+        raise ValueError("timeout_seconds must be finite")
     lookup_kwargs: dict[str, Any] = {}
     if environment_name:
         lookup_kwargs["environment_name"] = environment_name

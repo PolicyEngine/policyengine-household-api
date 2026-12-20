@@ -71,6 +71,11 @@ gateway_image="${image_base}/${gateway_service}:${image_tag}"
 gateway_min_instances="${HOUSEHOLD_CLOUD_RUN_GATEWAY_MIN_INSTANCES:-1}"
 gateway_max_instances="${HOUSEHOLD_CLOUD_RUN_GATEWAY_MAX_INSTANCES:-20}"
 gateway_concurrency="${HOUSEHOLD_CLOUD_RUN_GATEWAY_CONCURRENCY:-32}"
+if ! [[ "${gateway_concurrency}" =~ ^[0-9]+$ ]] ||
+  [ "${gateway_concurrency}" -le 0 ]; then
+  echo "::error::HOUSEHOLD_CLOUD_RUN_GATEWAY_CONCURRENCY (${gateway_concurrency}) must be a positive integer"
+  exit 1
+fi
 # Reserve HTTP threads above Cloud Run concurrency so /liveness_check and
 # /readiness_check still execute promptly when every client slot is busy with
 # long Modal or fallback requests.

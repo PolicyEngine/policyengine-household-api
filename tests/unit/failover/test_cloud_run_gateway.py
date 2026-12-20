@@ -2561,3 +2561,173 @@ def test_liveness_saturation_clamped_above_request_timeout_and_rejects_nonfinite
             manifest_loader=_manifest,
             readiness_saturation_seconds=float("inf"),
         )
+
+
+def test_sparse_isolated_blips_hours_apart_do_not_trip_sustained_tier2():
+    clock = [1000.0]
+    client = _client(
+        clock=lambda: clock[0],
+        modal_request=lambda app_name, payload: (_ for _ in ()).throw(
+            ModalBackendUnavailable("isolated transient blip")
+        ),
+        modal_health_probe=lambda app_name: None,
+        modal_canary_probe=lambda: None,
+        circuit_policy=ModalCircuitPolicy(),
+    )
+
+    # Three isolated transient errors separated by 12 hours must expire out of
+    # the 300s Tier 2 window instead of accumulating into a false failover.
+    for hour_offset in (0.0, 12 * 3600.0, 24 * 3600.0):
+        clock[0] = 1000.0 + hour_offset
+        resp = client.post("/us/calculate", json={"household": {}})
+        assert resp.status_code == 503
+        assert resp.headers["X-PolicyEngine-Backend"] == "none"
+        assert resp.headers["X-PolicyEngine-Primary-State"] == "healthy"
+
+
+def test_full_capacity_without_rejection_is_not_marked_saturated():
+    clock = [100.0]
+    sem = threading.BoundedSemaphore(1)
+    monitor = _ExecutorMonitor(capacity=1, time_source=lambda: clock[0])
+
+    # Reaching full capacity legitimately with zero rejected requests must not
+    # start the saturation timer.
+    assert monitor.try_acquire(sem) is True
+    clock[0] = 145.0
+    assert monitor.saturation_duration(sem) == 0.0
+    monitor.release(sem, saturated=False)
+
+
+def test_peer_health_publishes_and_clears_abandonment_transitions(
+    monkeypatch, tmp_path
+):
+    clock = [1000.0]
+    runner = worker_dispatch._ModalAsyncRunner(time_source=lambda: clock[0])
+    monkeypatch.setattr(worker_dispatch, "_MODAL_ASYNC_RUNNER", runner)
+    monkeypatch.setattr(
+        "policyengine_household_failover.cloud_run_gateway."
+        "modal_async_abandoned_elapsed",
+        runner.abandoned_elapsed,
+    )
+    monkeypatch.setattr(
+        "policyengine_household_failover.cloud_run_gateway."
+        "modal_async_abandoned_duration",
+        runner.abandoned_duration,
+    )
+    monkeypatch.setattr(
+        "policyengine_household_failover.cloud_run_gateway."
+        "register_modal_abandonment_listener",
+        runner.add_abandoned_listener,
+    )
+    alive_pids = {201, 202}
+    store_a = _PeerHealthStore(
+        tmp_path,
+        pid=201,
+        wall_clock=lambda: clock[0],
+        is_pid_alive=lambda pid: pid in alive_pids,
+    )
+    store_b = _PeerHealthStore(
+        tmp_path,
+        pid=202,
+        wall_clock=lambda: clock[0],
+        is_pid_alive=lambda pid: pid in alive_pids,
+    )
+    release = threading.Event()
+    worker = FakeWorkerDispatch(
+        results=[{"status_code": 200, "body": b"OK", "headers": []}],
+        hang_remote=True,
+        resist_cancel=True,
+        release_hang_event=release,
+    )
+    install_fake_modal(monkeypatch, worker)
+
+    app_a = create_gateway_app(
+        manifest_loader=_manifest,
+        fallback_request=lambda resolved, payload: _json_response(
+            {"backend": "cloud_run"}
+        ),
+        modal_status_checker=lambda: {},
+        fallback_warmup=lambda resolved: None,
+        circuit_registry=CircuitRegistry(time_source=lambda: clock[0]),
+        modal_request_timeout_seconds=0.05,
+        modal_probe_timeout_seconds=0.05,
+        readiness_saturation_seconds=30.0,
+        liveness_saturation_seconds=120.0,
+        peer_health_store=store_a,
+    )
+    app_b = create_gateway_app(
+        manifest_loader=_manifest,
+        modal_request=lambda app_name, payload: _json_response(
+            {"backend": "modal"}
+        ),
+        modal_health_probe=lambda app_name: None,
+        modal_canary_probe=lambda: None,
+        fallback_request=lambda resolved, payload: _json_response(
+            {"backend": "cloud_run"}
+        ),
+        modal_status_checker=lambda: {},
+        fallback_warmup=lambda resolved: None,
+        circuit_registry=CircuitRegistry(time_source=lambda: clock[0]),
+        readiness_saturation_seconds=30.0,
+        liveness_saturation_seconds=120.0,
+        peer_health_store=store_b,
+    )
+    client_b = app_b.test_client()
+
+    try:
+        # Trigger an abandoned task inside Worker A (without probing Worker A).
+        with pytest.raises(TimeoutError, match="did not unwind"):
+            worker_dispatch.call_modal_worker_dispatch(
+                "modal-current",
+                {
+                    "method": "GET",
+                    "path": "/liveness_check",
+                    "query_string": "",
+                    "headers": {},
+                    "body": b"",
+                },
+                timeout_seconds=0.02,
+            )
+        assert app_a is not None
+        # Switch sibling B to observe Worker A's published peer file only
+        # (local abandoned_elapsed for B is mocked to None).
+        monkeypatch.setattr(
+            "policyengine_household_failover.cloud_run_gateway."
+            "modal_async_abandoned_elapsed",
+            lambda: None,
+        )
+        monkeypatch.setattr(
+            "policyengine_household_failover.cloud_run_gateway."
+            "modal_async_abandoned_duration",
+            lambda: 0.0,
+        )
+        clock[0] = 1035.0
+        assert client_b.get("/readiness_check").status_code == 503
+        assert client_b.get("/liveness_check").status_code == 200
+        clock[0] = 1125.0
+        assert client_b.get("/liveness_check").status_code == 503
+
+        # Once the abandoned task finishes, Worker A's listener clears the
+        # peer file immediately so sibling B returns 200 without needing a
+        # probe to hit Worker A.
+        monkeypatch.setattr(
+            "policyengine_household_failover.cloud_run_gateway."
+            "modal_async_abandoned_elapsed",
+            runner.abandoned_elapsed,
+        )
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while (
+            runner.abandoned_call_count() > 0 and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+        assert client_b.get("/readiness_check").status_code == 200
+        assert client_b.get("/liveness_check").status_code == 200
+    finally:
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while (
+            runner.abandoned_call_count() > 0 and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+        runner.close()

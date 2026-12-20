@@ -83,6 +83,8 @@ from policyengine_household_common.worker_dispatch import (
     call_modal_worker_dispatch,
     default_cancellation_grace_seconds,
     modal_async_abandoned_duration,
+    modal_async_abandoned_elapsed,
+    register_modal_abandonment_listener,
 )
 
 
@@ -179,8 +181,6 @@ class FallbackBackendUnavailable(RuntimeError):
 class ChannelCircuit:
     attempts: list[tuple[float, bool]] | None = None
     request_attempts: list[tuple[float, bool]] | None = None
-    consecutive_request_failures: int = 0
-    first_consecutive_request_failure_at: float | None = None
     is_open: bool = False
     opened_at: float = 0.0
     last_probe_at: float = 0.0
@@ -243,11 +243,7 @@ class _ExecutorMonitor:
                 acquired = False
             else:
                 self._in_flight += 1
-                if self._in_flight >= self.capacity:
-                    if self._semaphore_saturated_since is None:
-                        self._semaphore_saturated_since = self._time()
-                else:
-                    self._semaphore_saturated_since = None
+                self._semaphore_saturated_since = None
                 notify = self._is_marked_saturated_locked() != was_saturated
                 acquired = True
         if notify and self._on_transition is not None:
@@ -378,10 +374,13 @@ class _PeerHealthStore:
         is_pid_alive: Callable[[int], bool] | None = None,
     ) -> None:
         self._dir = Path(directory)
-        self._pid = os.getpid() if pid is None else pid
+        self._pid = pid
         self._wall_clock = wall_clock or time.time
         self._is_pid_alive = is_pid_alive or _pid_is_alive
         self._lock = threading.Lock()
+
+    def _current_pid(self) -> int:
+        return os.getpid() if self._pid is None else self._pid
 
     def publish(
         self,
@@ -390,9 +389,10 @@ class _PeerHealthStore:
         probe_saturated_for: float | None,
         abandoned_for: float | None,
     ) -> None:
+        pid = self._current_pid()
         now = self._wall_clock()
         payload = {
-            "pid": self._pid,
+            "pid": pid,
             "request_saturated_since": (
                 now - request_saturated_for
                 if request_saturated_for is not None
@@ -408,8 +408,8 @@ class _PeerHealthStore:
             ),
             "updated_at": now,
         }
-        target = self._dir / f"worker-{self._pid}.json"
-        temp = self._dir / f".worker-{self._pid}.{threading.get_ident()}.tmp"
+        target = self._dir / f"worker-{pid}.json"
+        temp = self._dir / f".worker-{pid}.{threading.get_ident()}.tmp"
         with self._lock:
             try:
                 self._dir.mkdir(parents=True, exist_ok=True)
@@ -423,6 +423,7 @@ class _PeerHealthStore:
                 LOGGER.debug("Failed to publish peer gateway health state")
 
     def peer_wedge_reason(self, threshold_seconds: float) -> str | None:
+        my_pid = self._current_pid()
         now = self._wall_clock()
         try:
             entries = list(self._dir.glob("worker-*.json"))
@@ -436,7 +437,7 @@ class _PeerHealthStore:
             if not isinstance(data, dict):
                 continue
             peer_pid = data.get("pid")
-            if not isinstance(peer_pid, int) or peer_pid == self._pid:
+            if not isinstance(peer_pid, int) or peer_pid == my_pid:
                 continue
             if not self._is_pid_alive(peer_pid):
                 try:
@@ -538,8 +539,6 @@ class CircuitRegistry:
                     now,
                     policy.unconfirmed_failure_window_seconds,
                 )
-                circuit.consecutive_request_failures = 0
-                circuit.first_consecutive_request_failure_at = None
             circuit.recovery_successes = 0
 
     def record_failure(
@@ -564,9 +563,6 @@ class CircuitRegistry:
                     now,
                     policy.unconfirmed_failure_window_seconds,
                 )
-                if circuit.consecutive_request_failures == 0:
-                    circuit.first_consecutive_request_failure_at = now
-                circuit.consecutive_request_failures += 1
             if circuit.is_open:
                 return False
             return self._threshold_reached(circuit.attempts, policy)
@@ -596,8 +592,9 @@ class CircuitRegistry:
             )
             if circuit.is_open:
                 return False
+            req_attempts = circuit.request_attempts or []
             if self._threshold_reached(
-                circuit.request_attempts,
+                req_attempts,
                 policy,
                 min_failures=max(
                     policy.unconfirmed_failure_min_count,
@@ -605,11 +602,14 @@ class CircuitRegistry:
                 ),
             ):
                 return True
+            # Low-traffic sustained black-hole: all attempts in the rolling
+            # Tier 2 window are failures (so ancient blips separated by hours
+            # naturally expire), with at least sustained_failure_min_count
+            # failures spanning >= sustained_failure_seconds.
             if (
-                circuit.consecutive_request_failures
-                >= policy.sustained_failure_min_count
-                and circuit.first_consecutive_request_failure_at is not None
-                and now - circuit.first_consecutive_request_failure_at
+                len(req_attempts) >= policy.sustained_failure_min_count
+                and all(not succeeded for _, succeeded in req_attempts)
+                and req_attempts[-1][0] - req_attempts[0][0]
                 >= policy.sustained_failure_seconds
             ):
                 return True
@@ -644,8 +644,6 @@ class CircuitRegistry:
             circuit.attempts.clear()
             circuit.attempts.append((now, True))
             circuit.request_attempts.clear()
-            circuit.consecutive_request_failures = 0
-            circuit.first_consecutive_request_failure_at = None
             return True
 
     def record_recovery_failure(self, channel: str) -> None:
@@ -898,7 +896,6 @@ def create_gateway_app(
     def _publish_peer_health() -> None:
         if peer_health is None:
             return
-        abandoned_for = modal_async_abandoned_duration()
         peer_health.publish(
             request_saturated_for=request_monitor.saturation_elapsed(
                 _MODAL_EXECUTOR_SEMAPHORE
@@ -906,7 +903,7 @@ def create_gateway_app(
             probe_saturated_for=probe_monitor.saturation_elapsed(
                 _MODAL_PROBE_EXECUTOR_SEMAPHORE
             ),
-            abandoned_for=abandoned_for if abandoned_for > 0 else None,
+            abandoned_for=modal_async_abandoned_elapsed(),
         )
 
     request_monitor = _ExecutorMonitor(
@@ -919,6 +916,14 @@ def create_gateway_app(
         time_source=circuits.now,
         on_transition=_publish_peer_health,
     )
+    if peer_health is not None:
+        # Keep the weak listener alive for the lifetime of this Flask app so
+        # abandonment starts/completions immediately refresh peer health state
+        # without waiting for a probe to land on this worker.
+        app.extensions["policyengine_peer_health_publisher"] = (
+            _publish_peer_health
+        )
+        register_modal_abandonment_listener(_publish_peer_health)
 
     def _gateway_wedge_reason(threshold_seconds: float) -> str | None:
         request_elapsed = request_monitor.saturation_elapsed(
@@ -927,12 +932,21 @@ def create_gateway_app(
         probe_elapsed = probe_monitor.saturation_elapsed(
             _MODAL_PROBE_EXECUTOR_SEMAPHORE
         )
-        abandoned_for = modal_async_abandoned_duration()
+        abandoned_elapsed = modal_async_abandoned_elapsed()
+        abandoned_for = (
+            abandoned_elapsed
+            if abandoned_elapsed is not None
+            else modal_async_abandoned_duration()
+        )
         if peer_health is not None:
             peer_health.publish(
                 request_saturated_for=request_elapsed,
                 probe_saturated_for=probe_elapsed,
-                abandoned_for=abandoned_for if abandoned_for > 0 else None,
+                abandoned_for=(
+                    abandoned_elapsed
+                    if abandoned_elapsed is not None
+                    else (abandoned_for if abandoned_for > 0 else None)
+                ),
             )
         if (
             request_elapsed is not None
@@ -1518,6 +1532,17 @@ def _route_to_backend(
                     payload,
                     call_fallback=call_fallback,
                 )
+        if circuits.is_open(resolved.channel):
+            _record_failover_event(
+                "fallback_selected",
+                reason="modal_circuit_open",
+                channel=resolved.channel,
+            )
+            return _route_to_fallback_or_503(
+                resolved,
+                payload,
+                call_fallback=call_fallback,
+            )
         return _backend_unavailable_response(resolved), "none"
 
 
