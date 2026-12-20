@@ -79,6 +79,9 @@ gateway_public_url="${HOUSEHOLD_CLOUD_RUN_GATEWAY_PUBLIC_URL:-}"
 gateway_probe_period_seconds="${HOUSEHOLD_CLOUD_RUN_GATEWAY_PROBE_PERIOD_SECONDS:-2}"
 gateway_probe_timeout_seconds="${HOUSEHOLD_CLOUD_RUN_GATEWAY_PROBE_TIMEOUT_SECONDS:-2}"
 gateway_probe_failure_threshold="${HOUSEHOLD_CLOUD_RUN_GATEWAY_PROBE_FAILURE_THRESHOLD:-30}"
+gateway_liveness_period_seconds="${HOUSEHOLD_CLOUD_RUN_GATEWAY_LIVENESS_PERIOD_SECONDS:-30}"
+gateway_liveness_timeout_seconds="${HOUSEHOLD_CLOUD_RUN_GATEWAY_LIVENESS_TIMEOUT_SECONDS:-5}"
+gateway_liveness_failure_threshold="${HOUSEHOLD_CLOUD_RUN_GATEWAY_LIVENESS_FAILURE_THRESHOLD:-3}"
 
 worker_min_instances="${HOUSEHOLD_CLOUD_RUN_WORKER_MIN_INSTANCES:-0}"
 worker_max_instances="${HOUSEHOLD_CLOUD_RUN_WORKER_MAX_INSTANCES:-100}"
@@ -301,6 +304,9 @@ append_env_if_set \
   HOUSEHOLD_FAILOVER_MODAL_FAILURE_MIN_COUNT
 append_env_if_set \
   "${gateway_env_file}" \
+  HOUSEHOLD_FAILOVER_MODAL_UNCONFIRMED_FAILURE_MIN_COUNT
+append_env_if_set \
+  "${gateway_env_file}" \
   HOUSEHOLD_FAILOVER_MODAL_FAILURE_RATE
 append_env_if_set \
   "${gateway_env_file}" \
@@ -311,6 +317,12 @@ append_env_if_set \
 append_env_if_set \
   "${gateway_env_file}" \
   HOUSEHOLD_FAILOVER_MODAL_RECOVERY_SUCCESSES
+append_env_if_set \
+  "${gateway_env_file}" \
+  HOUSEHOLD_FAILOVER_READINESS_SATURATION_SECONDS
+append_env_if_set \
+  "${gateway_env_file}" \
+  HOUSEHOLD_FAILOVER_LIVENESS_SATURATION_SECONDS
 append_env_value \
   "${gateway_env_file}" \
   HOUSEHOLD_FAILOVER_CLOUD_RUN_WORKER_TIMEOUT_SECONDS \
@@ -379,7 +391,11 @@ apply_startup_probe \
   "${gateway_service}" \
   "${gateway_probe_period_seconds}" \
   "${gateway_probe_timeout_seconds}" \
-  "${gateway_probe_failure_threshold}"
+  "${gateway_probe_failure_threshold}" \
+  "/liveness_check" \
+  "${gateway_liveness_period_seconds}" \
+  "${gateway_liveness_timeout_seconds}" \
+  "${gateway_liveness_failure_threshold}"
 
 gateway_url="$(
   "${gcloud_bin}" run services describe "${gateway_service}" \

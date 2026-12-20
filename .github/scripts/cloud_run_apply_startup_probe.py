@@ -19,6 +19,15 @@ def main() -> int:
         failure_threshold=args.failure_threshold,
         initial_delay_seconds=args.initial_delay_seconds,
     )
+    if args.liveness_path:
+        apply_liveness_probe(
+            service,
+            path=args.liveness_path,
+            period_seconds=args.liveness_period_seconds,
+            timeout_seconds=args.liveness_timeout_seconds,
+            failure_threshold=args.liveness_failure_threshold,
+            initial_delay_seconds=args.liveness_initial_delay_seconds,
+        )
     args.output_yaml.write_text(
         yaml.safe_dump(service, sort_keys=False),
     )
@@ -27,7 +36,10 @@ def main() -> int:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Apply an HTTP startup probe to Cloud Run service YAML.",
+        description=(
+            "Apply an HTTP startup probe (and optional HTTP liveness probe) "
+            "to Cloud Run service YAML."
+        ),
     )
     parser.add_argument(
         "--input-yaml",
@@ -70,6 +82,35 @@ def _parse_args() -> argparse.Namespace:
         default=0,
         help="Seconds to wait before the first probe attempt.",
     )
+    parser.add_argument(
+        "--liveness-path",
+        default=None,
+        help="Optional HTTP path for a Cloud Run livenessProbe.",
+    )
+    parser.add_argument(
+        "--liveness-period-seconds",
+        type=int,
+        default=30,
+        help="Seconds between liveness probe attempts (1-240).",
+    )
+    parser.add_argument(
+        "--liveness-timeout-seconds",
+        type=int,
+        default=5,
+        help="Seconds before a liveness probe attempt times out (<= period).",
+    )
+    parser.add_argument(
+        "--liveness-failure-threshold",
+        type=int,
+        default=3,
+        help="Consecutive liveness probe failures before container restart (1-10).",
+    )
+    parser.add_argument(
+        "--liveness-initial-delay-seconds",
+        type=int,
+        default=0,
+        help="Seconds to wait after startup before the first liveness probe (0-240).",
+    )
     args = parser.parse_args()
     for option_name, value in (
         ("--period-seconds", args.period_seconds),
@@ -80,7 +121,43 @@ def _parse_args() -> argparse.Namespace:
             raise SystemExit(f"{option_name} must be a positive integer")
     if args.initial_delay_seconds < 0:
         raise SystemExit("--initial-delay-seconds must not be negative")
+    if args.liveness_path:
+        if not 1 <= args.liveness_period_seconds <= 240:
+            raise SystemExit(
+                "--liveness-period-seconds must be between 1 and 240"
+            )
+        if not 1 <= args.liveness_timeout_seconds <= 240:
+            raise SystemExit(
+                "--liveness-timeout-seconds must be between 1 and 240"
+            )
+        if args.liveness_timeout_seconds > args.liveness_period_seconds:
+            raise SystemExit(
+                "--liveness-timeout-seconds must not exceed "
+                "--liveness-period-seconds"
+            )
+        if not 1 <= args.liveness_failure_threshold <= 10:
+            raise SystemExit(
+                "--liveness-failure-threshold must be between 1 and 10"
+            )
+        if not 0 <= args.liveness_initial_delay_seconds <= 240:
+            raise SystemExit(
+                "--liveness-initial-delay-seconds must be between 0 and 240"
+            )
     return args
+
+
+def _first_container(service: dict[str, Any]) -> dict[str, Any]:
+    containers = (
+        service.setdefault("spec", {})
+        .setdefault("template", {})
+        .setdefault("spec", {})
+        .setdefault("containers", [{}])
+    )
+    if not isinstance(containers, list) or not containers:
+        raise SystemExit(
+            "spec.template.spec.containers must be a non-empty list"
+        )
+    return containers[0]
 
 
 def apply_startup_probe(
@@ -92,17 +169,25 @@ def apply_startup_probe(
     failure_threshold: int,
     initial_delay_seconds: int = 0,
 ) -> None:
-    containers = (
-        service.setdefault("spec", {})
-        .setdefault("template", {})
-        .setdefault("spec", {})
-        .setdefault("containers", [{}])
-    )
-    if not isinstance(containers, list) or not containers:
-        raise SystemExit(
-            "spec.template.spec.containers must be a non-empty list"
-        )
-    containers[0]["startupProbe"] = {
+    _first_container(service)["startupProbe"] = {
+        "httpGet": {"path": path},
+        "initialDelaySeconds": initial_delay_seconds,
+        "periodSeconds": period_seconds,
+        "timeoutSeconds": timeout_seconds,
+        "failureThreshold": failure_threshold,
+    }
+
+
+def apply_liveness_probe(
+    service: dict[str, Any],
+    *,
+    path: str,
+    period_seconds: int,
+    timeout_seconds: int,
+    failure_threshold: int,
+    initial_delay_seconds: int = 0,
+) -> None:
+    _first_container(service)["livenessProbe"] = {
         "httpGet": {"path": path},
         "initialDelaySeconds": initial_delay_seconds,
         "periodSeconds": period_seconds,

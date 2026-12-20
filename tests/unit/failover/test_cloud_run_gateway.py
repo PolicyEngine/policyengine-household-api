@@ -3,6 +3,7 @@ import http.client
 import json
 import sys
 import threading
+import time
 import types
 
 from flask import Response
@@ -11,6 +12,7 @@ from policyengine_observability import ObservabilityConfig
 from policyengine_observability import ObservabilityRuntime
 from policyengine_observability import RequestObservabilityContext
 
+from policyengine_household_common import worker_dispatch
 from policyengine_household_failover.cloud_run_gateway import (
     CircuitRegistry,
     FallbackBackendUnavailable,
@@ -21,11 +23,17 @@ from policyengine_household_failover.cloud_run_gateway import (
     _modal_canary_confirms_outage,
     _run_modal_operation,
     call_cloud_run_worker,
+    call_modal_worker,
     create_gateway_app,
     modal_status_summary,
     probe_modal_canary,
     probe_modal_worker,
     warm_cloud_run_worker,
+)
+from tests.fixtures.modal_fakes import (
+    FakeModalNotFoundError,
+    FakeWorkerDispatch,
+    install_fake_modal,
 )
 from policyengine_household_common.cloud_run_responses import (
     STREAMED_RESPONSE_THRESHOLD_BYTES,
@@ -96,6 +104,8 @@ def _client(
     modal_request_timeout_seconds=None,
     modal_probe_timeout_seconds=None,
     modal_canary_timeout_seconds=None,
+    readiness_saturation_seconds=None,
+    liveness_saturation_seconds=None,
     manifest_loader=None,
     client_id_attributor=None,
     request_records=None,
@@ -118,6 +128,8 @@ def _client(
         modal_request_timeout_seconds=modal_request_timeout_seconds,
         modal_probe_timeout_seconds=modal_probe_timeout_seconds,
         modal_canary_timeout_seconds=modal_canary_timeout_seconds,
+        readiness_saturation_seconds=readiness_saturation_seconds,
+        liveness_saturation_seconds=liveness_saturation_seconds,
         client_id_attributor=client_id_attributor,
     )
     if request_records is not None:
@@ -1053,14 +1065,15 @@ def test_cloud_run_worker_warmup_swallows_auth_failure(monkeypatch):
 
 
 def test_probe_modal_worker_uses_liveness_dispatch(monkeypatch):
-    captured_payloads = _install_fake_modal(
-        monkeypatch,
-        class_result={"status_code": 200, "body": b"OK", "headers": []},
+    worker = FakeWorkerDispatch(
+        results=[{"status_code": 200, "body": b"OK", "headers": []}],
+        expected_app_name="modal-current",
     )
+    install_fake_modal(monkeypatch, worker)
 
     probe_modal_worker("modal-current")
 
-    assert captured_payloads == [
+    assert worker.received_payloads == [
         {
             "method": "GET",
             "path": "/liveness_check",
@@ -1072,46 +1085,39 @@ def test_probe_modal_worker_uses_liveness_dispatch(monkeypatch):
 
 
 def test_probe_modal_worker_liveness_supports_legacy_function(monkeypatch):
-    captured_payloads = _install_fake_modal(
-        monkeypatch,
-        function_result={"status_code": 200, "body": b"OK", "headers": []},
+    worker = FakeWorkerDispatch(
+        results=[{"status_code": 200, "body": b"OK", "headers": []}],
+        expected_app_name="modal-current",
+        cls_lookup_error=FakeModalNotFoundError("no class"),
     )
+    install_fake_modal(monkeypatch, worker)
 
     probe_modal_worker("modal-current")
 
-    assert captured_payloads[0]["path"] == "/liveness_check"
+    assert worker.received_payloads[0]["path"] == "/liveness_check"
 
 
 def test_probe_modal_canary_uses_configured_modal_app(monkeypatch):
-    captured = {}
-
-    class FakeModalFunction:
-        @staticmethod
-        def from_name(app_name, object_name, **kwargs):
-            captured["app_name"] = app_name
-            captured["object_name"] = object_name
-            captured["kwargs"] = kwargs
-            return types.SimpleNamespace(remote=lambda: {"ok": True})
-
+    worker = FakeWorkerDispatch(
+        canary_results=[{"ok": True}],
+        canary_app_name="custom-canary",
+        canary_function_name="custom_ping",
+        expected_environment_name="testing",
+    )
     monkeypatch.setenv("MODAL_ENVIRONMENT", "testing")
     monkeypatch.setenv("HOUSEHOLD_MODAL_CANARY_APP_NAME", "custom-canary")
     monkeypatch.setenv(
         "HOUSEHOLD_FAILOVER_MODAL_CANARY_FUNCTION_NAME",
         "custom_ping",
     )
-    monkeypatch.setitem(
-        sys.modules,
-        "modal",
-        types.SimpleNamespace(Function=FakeModalFunction),
-    )
+    install_fake_modal(monkeypatch, worker)
 
     probe_modal_canary()
 
-    assert captured == {
-        "app_name": "custom-canary",
-        "object_name": "custom_ping",
-        "kwargs": {"environment_name": "testing"},
-    }
+    assert worker.canary_calls == 1
+    assert worker.lookup_calls == [
+        ("Function", "custom-canary", "custom_ping", "testing")
+    ]
 
 
 def test_unknown_exact_package_version_returns_unprocessable_entity():
@@ -1580,49 +1586,485 @@ def test_recovery_probe_saturation_preserves_recovery_progress(monkeypatch):
     assert registry.state("current").recovery_successes == 1
 
 
-def _install_fake_modal(
-    monkeypatch,
-    *,
-    class_result=None,
-    function_result=None,
+def test_call_modal_worker_bounds_dispatch_with_timeout(monkeypatch):
+    worker = FakeWorkerDispatch(
+        results=[{"status_code": 200, "body": b"OK", "headers": []}],
+        expected_app_name="modal-current",
+        expected_environment_name="testing",
+    )
+    monkeypatch.setenv("MODAL_ENVIRONMENT", "testing")
+    install_fake_modal(monkeypatch, worker)
+    recorded_timeouts = []
+    real_call = worker_dispatch.call_modal_function
+
+    def spy_call(function, *args, timeout_seconds=None, **kwargs):
+        recorded_timeouts.append(timeout_seconds)
+        return real_call(
+            function, *args, timeout_seconds=timeout_seconds, **kwargs
+        )
+
+    monkeypatch.setattr(worker_dispatch, "call_modal_function", spy_call)
+
+    response = call_modal_worker(
+        "modal-current",
+        {
+            "method": "GET",
+            "path": "/liveness_check",
+            "query_string": "",
+            "headers": {},
+            "body": b"",
+        },
+        timeout_seconds=7.5,
+    )
+
+    assert response.status_code == 200
+    assert worker.async_calls == 1
+    assert recorded_timeouts == [7.5]
+
+
+def test_probe_modal_worker_bounds_dispatch_with_timeout(monkeypatch):
+    worker = FakeWorkerDispatch(
+        results=[{"status_code": 200, "body": b"OK", "headers": []}],
+        expected_app_name="modal-current",
+    )
+    install_fake_modal(monkeypatch, worker)
+    recorded_timeouts = []
+    real_call = worker_dispatch.call_modal_function
+
+    def spy_call(function, *args, timeout_seconds=None, **kwargs):
+        recorded_timeouts.append(timeout_seconds)
+        return real_call(
+            function, *args, timeout_seconds=timeout_seconds, **kwargs
+        )
+
+    monkeypatch.setattr(worker_dispatch, "call_modal_function", spy_call)
+
+    probe_modal_worker("modal-current", timeout_seconds=2.5)
+
+    assert worker.async_calls == 1
+    assert recorded_timeouts == [2.5]
+
+
+def test_probe_modal_canary_bounds_dispatch_with_timeout(monkeypatch):
+    worker = FakeWorkerDispatch(
+        canary_results=[{"ok": True}],
+        canary_app_name="policyengine-household-api-canary",
+        canary_function_name="ping",
+    )
+    install_fake_modal(monkeypatch, worker)
+    recorded_timeouts = []
+    real_call = worker_dispatch.call_modal_function
+
+    def spy_call(function, *args, timeout_seconds=None, **kwargs):
+        recorded_timeouts.append(timeout_seconds)
+        return real_call(
+            function, *args, timeout_seconds=timeout_seconds, **kwargs
+        )
+
+    monkeypatch.setattr(
+        "policyengine_household_failover.cloud_run_gateway.call_modal_function",
+        spy_call,
+    )
+
+    probe_modal_canary(timeout_seconds=3.0)
+
+    assert worker.canary_calls == 1
+    assert worker.async_calls == 1
+    assert recorded_timeouts == [3.0]
+
+
+@pytest.mark.parametrize("resist_cancel", [False, True])
+def test_equal_deadlines_release_executor_slot_on_hung_modal_call(
+    monkeypatch, resist_cancel
 ):
-    captured_payloads = []
+    release = threading.Event()
+    worker = FakeWorkerDispatch(
+        results=[{"status_code": 200, "body": b"OK", "headers": []}],
+        hang_remote=True,
+        resist_cancel=resist_cancel,
+        release_hang_event=release,
+    )
+    install_fake_modal(monkeypatch, worker)
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    semaphore = threading.BoundedSemaphore(1)
 
-    class NotFoundError(Exception):
-        pass
-
-    class FakeModalCls:
-        @staticmethod
-        def from_name(app_name, object_name, **kwargs):
-            if class_result is None:
-                raise NotFoundError()
-
-            class FakeWorkerClass:
-                def __call__(self):
-                    return types.SimpleNamespace(
-                        handle_household_request=types.SimpleNamespace(
-                            remote=lambda payload: (
-                                captured_payloads.append(payload)
-                                or class_result
-                            )
-                        )
-                    )
-
-            return FakeWorkerClass()
-
-    class FakeModalFunction:
-        @staticmethod
-        def from_name(app_name, object_name, **kwargs):
-            return types.SimpleNamespace(
-                remote=lambda payload: (
-                    captured_payloads.append(payload) or function_result
-                )
+    try:
+        # Mirror production by passing the identical deadline to both the
+        # outer executor wait and the inner Modal SDK call.
+        with pytest.raises(ModalBackendUnavailable):
+            _run_modal_operation(
+                lambda: call_modal_worker(
+                    "modal-current",
+                    {
+                        "method": "GET",
+                        "path": "/liveness_check",
+                        "query_string": "",
+                        "headers": {},
+                        "body": b"",
+                    },
+                    timeout_seconds=0.03,
+                ),
+                timeout_seconds=0.03,
+                executor=executor,
+                semaphore=semaphore,
             )
 
-    fake_modal = types.SimpleNamespace(
-        Cls=FakeModalCls,
-        Function=FakeModalFunction,
-        exception=types.SimpleNamespace(NotFoundError=NotFoundError),
+        assert worker.remote_started.is_set()
+        assert worker.remote_cancelled.wait(timeout=1.0)
+        # Even when the outer wait wins the race or the coroutine resists
+        # cancellation, the inner hard deadline unblocks the executor thread
+        # and returns the semaphore permit within bounded grace.
+        assert semaphore.acquire(timeout=1.0) is True
+        semaphore.release()
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
+        deadline = time.monotonic() + 2.0
+        while (
+            worker_dispatch.modal_async_abandoned_duration() > 0
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+
+
+def test_gateway_default_callables_forward_configured_deadlines(monkeypatch):
+    monkeypatch.setenv("MODAL_ENVIRONMENT", "testing")
+    monkeypatch.setenv(
+        "HOUSEHOLD_FAILOVER_MODAL_REQUEST_TIMEOUT_SECONDS", "12.5"
     )
-    monkeypatch.setitem(sys.modules, "modal", fake_modal)
-    return captured_payloads
+    monkeypatch.setenv("HOUSEHOLD_FAILOVER_MODAL_PROBE_TIMEOUT_SECONDS", "3.5")
+    monkeypatch.setenv(
+        "HOUSEHOLD_FAILOVER_MODAL_CANARY_TIMEOUT_SECONDS", "2.5"
+    )
+    worker = FakeWorkerDispatch(
+        results=[
+            {"status_code": 200, "body": b"OK", "headers": []},
+            RuntimeError("modal request transport error"),
+        ],
+        canary_results=[RuntimeError("canary failed")],
+        canary_app_name="policyengine-household-api-canary",
+        canary_function_name="ping",
+        expected_environment_name="testing",
+    )
+    install_fake_modal(monkeypatch, worker)
+    recorded_timeouts = []
+    real_call = worker_dispatch.call_modal_function
+
+    def spy_call(function, *args, timeout_seconds=None, **kwargs):
+        recorded_timeouts.append(timeout_seconds)
+        return real_call(
+            function, *args, timeout_seconds=timeout_seconds, **kwargs
+        )
+
+    monkeypatch.setattr(worker_dispatch, "call_modal_function", spy_call)
+    monkeypatch.setattr(
+        "policyengine_household_failover.cloud_run_gateway.call_modal_function",
+        spy_call,
+    )
+
+    clock = [100.0]
+    app = create_gateway_app(
+        manifest_loader=_manifest,
+        fallback_request=lambda resolved, payload: _json_response(
+            {"backend": "cloud_run"}
+        ),
+        modal_status_checker=lambda: {},
+        fallback_warmup=lambda resolved: None,
+        circuit_registry=CircuitRegistry(time_source=lambda: clock[0]),
+        circuit_policy=ModalCircuitPolicy(
+            failure_min_count=1,
+            failure_rate=0.5,
+            failure_window_seconds=60.0,
+        ),
+    )
+
+    response = app.test_client().post("/us/calculate", json={"household": {}})
+
+    assert response.status_code == 200
+    assert response.headers["X-PolicyEngine-Backend"] == "cloud_run"
+    # Order: health probe (3.5s) -> request (12.5s) -> canary confirmation (2.5s).
+    assert recorded_timeouts == [3.5, 12.5, 2.5]
+
+
+def test_sustained_request_failures_open_circuit_when_canary_passes(
+    monkeypatch,
+):
+    alerts = []
+    warmups = []
+    monkeypatch.setattr(
+        "policyengine_household_failover.cloud_run_gateway."
+        "notify_failover_lifecycle_event",
+        lambda event, **fields: alerts.append((event, fields)),
+    )
+    client = _client(
+        modal_request=lambda app_name, payload: (_ for _ in ()).throw(
+            ModalBackendUnavailable("modal control-plane black-hole")
+        ),
+        modal_health_probe=lambda app_name: None,
+        modal_canary_probe=lambda: None,
+        fallback_warmup=lambda resolved: warmups.append(resolved.channel),
+        circuit_policy=ModalCircuitPolicy(
+            failure_min_count=10,
+            unconfirmed_failure_min_count=15,
+            failure_rate=0.5,
+            failure_window_seconds=60.0,
+        ),
+    )
+
+    # First 14 request failures stay closed while the canary passes.
+    for _ in range(14):
+        response = client.post("/us/calculate", json={"household": {}})
+        assert response.status_code == 503
+        assert response.headers["X-PolicyEngine-Backend"] == "none"
+        assert response.headers["X-PolicyEngine-Primary-State"] == "healthy"
+
+    # Crossing unconfirmed_failure_min_count opens the circuit even though
+    # the canary stayed healthy.
+    response = client.post("/us/calculate", json={"household": {}})
+    assert response.status_code == 200
+    assert response.get_json() == {"backend": "cloud_run"}
+    assert response.headers["X-PolicyEngine-Backend"] == "cloud_run"
+    assert response.headers["X-PolicyEngine-Primary-State"] == "unhealthy"
+    assert warmups == ["current"]
+    assert alerts == [
+        (
+            "modal_circuit_opened",
+            {
+                "channel": "current",
+                "reason": "sustained_request_failures",
+            },
+        ),
+        (
+            "fallback_selected",
+            {
+                "reason": "modal_request_failures_sustained",
+                "channel": "current",
+            },
+        ),
+    ]
+
+    # Subsequent requests route directly to Cloud Run while open.
+    follow_up = client.post("/us/calculate", json={"household": {}})
+    assert follow_up.status_code == 200
+    assert follow_up.headers["X-PolicyEngine-Backend"] == "cloud_run"
+    assert follow_up.headers["X-PolicyEngine-Primary-State"] == "unhealthy"
+
+
+def test_sustained_request_failures_open_circuit_when_probe_executor_saturated(
+    monkeypatch,
+):
+    drained = threading.BoundedSemaphore(1)
+    assert drained.acquire(blocking=False) is True
+    monkeypatch.setattr(
+        "policyengine_household_failover.cloud_run_gateway."
+        "_MODAL_PROBE_EXECUTOR_SEMAPHORE",
+        drained,
+    )
+    client = _client(
+        modal_request=lambda app_name, payload: (_ for _ in ()).throw(
+            ModalBackendUnavailable("modal timed out")
+        ),
+        circuit_policy=ModalCircuitPolicy(
+            failure_min_count=2,
+            unconfirmed_failure_min_count=4,
+            failure_rate=0.5,
+            failure_window_seconds=60.0,
+        ),
+    )
+
+    for _ in range(3):
+        response = client.post("/us/calculate", json={"household": {}})
+        assert response.status_code == 503
+
+    response = client.post("/us/calculate", json={"household": {}})
+    assert response.status_code == 200
+    assert response.headers["X-PolicyEngine-Backend"] == "cloud_run"
+    assert response.headers["X-PolicyEngine-Primary-State"] == "unhealthy"
+
+
+def test_probes_stay_healthy_during_transient_saturation_and_cloud_run_fallback():
+    clock = [100.0]
+    saturated = [True]
+
+    def modal_request(app_name, payload):
+        if saturated[0]:
+            raise ModalExecutorSaturated("burst saturation")
+        raise ModalBackendUnavailable("modal outage")
+
+    client = _client(
+        clock=lambda: clock[0],
+        modal_request=modal_request,
+        modal_canary_probe=_canary_failure,
+        circuit_policy=ModalCircuitPolicy(
+            failure_min_count=1,
+            failure_rate=0.5,
+            failure_window_seconds=60.0,
+        ),
+        readiness_saturation_seconds=30.0,
+        liveness_saturation_seconds=120.0,
+    )
+
+    # Brief saturation (<30s) keeps both probes healthy and circuit closed.
+    response = client.post("/us/calculate", json={"household": {}})
+    assert response.status_code == 503
+    assert response.headers["X-PolicyEngine-Primary-State"] == "healthy"
+    clock[0] = 110.0
+    assert client.get("/readiness_check").status_code == 200
+    assert client.get("/liveness_check").status_code == 200
+
+    # Once Modal stops saturating and fails over cleanly to Cloud Run, the
+    # gateway is serving traffic via fallback so both probes MUST remain 200.
+    saturated[0] = False
+    fallback_response = client.post("/us/calculate", json={"household": {}})
+    assert fallback_response.status_code == 200
+    assert fallback_response.headers["X-PolicyEngine-Backend"] == "cloud_run"
+    assert (
+        fallback_response.headers["X-PolicyEngine-Primary-State"]
+        == "unhealthy"
+    )
+    clock[0] = 300.0
+    assert client.get("/readiness_check").status_code == 200
+    assert client.get("/liveness_check").status_code == 200
+
+
+def test_sustained_saturation_fails_readiness_trips_circuit_and_fails_liveness(
+    monkeypatch,
+):
+    clock = [100.0]
+    saturated = [True]
+    alerts = []
+    monkeypatch.setattr(
+        "policyengine_household_failover.cloud_run_gateway."
+        "notify_failover_lifecycle_event",
+        lambda event, **fields: alerts.append((event, fields)),
+    )
+
+    def modal_request(app_name, payload):
+        if saturated[0]:
+            raise ModalExecutorSaturated("executor wedged")
+        return _json_response({"backend": "modal"})
+
+    client = _client(
+        clock=lambda: clock[0],
+        modal_request=modal_request,
+        readiness_saturation_seconds=30.0,
+        liveness_saturation_seconds=120.0,
+    )
+
+    # Initial saturation starts the timer without tripping.
+    first = client.post("/us/calculate", json={"household": {}})
+    assert first.status_code == 503
+    assert first.headers["X-PolicyEngine-Primary-State"] == "healthy"
+
+    # Below the readiness window (25s < 30s): probes remain 200.
+    clock[0] = 125.0
+    assert client.get("/readiness_check").status_code == 200
+    assert client.get("/liveness_check").status_code == 200
+
+    # Past readiness threshold (31s >= 30s) but below liveness (120s):
+    # /readiness_check returns 503, /liveness_check stays 200, and the next
+    # request trips the circuit into Cloud Run fallback.
+    clock[0] = 131.0
+    readiness = client.get("/readiness_check")
+    assert readiness.status_code == 503
+    assert readiness.headers["Retry-After"] == "10"
+    assert readiness.get_json()["code"] == "gateway_unavailable"
+    assert (
+        "Modal request executor has been saturated"
+        in (readiness.get_json()["message"])
+    )
+    assert client.get("/liveness_check").status_code == 200
+
+    failover = client.post("/us/calculate", json={"household": {}})
+    assert failover.status_code == 200
+    assert failover.headers["X-PolicyEngine-Backend"] == "cloud_run"
+    assert failover.headers["X-PolicyEngine-Primary-State"] == "unhealthy"
+    assert alerts == [
+        (
+            "modal_circuit_opened",
+            {"channel": "current", "reason": "modal_executor_saturated"},
+        ),
+        (
+            "fallback_selected",
+            {"reason": "modal_executor_saturated", "channel": "current"},
+        ),
+    ]
+
+    # Past liveness threshold (121s >= 120s): /liveness_check returns 503 so
+    # Cloud Run recycles the wedged container.
+    clock[0] = 221.0
+    liveness = client.get("/liveness_check")
+    assert liveness.status_code == 503
+    assert liveness.get_json()["code"] == "gateway_unavailable"
+    assert (
+        "Modal request executor has been saturated"
+        in (liveness.get_json()["message"])
+    )
+
+
+def test_real_semaphore_exhaustion_trips_readiness_and_recovers_on_release(
+    monkeypatch,
+):
+    clock = [100.0]
+    drained = threading.BoundedSemaphore(1)
+    assert drained.acquire(blocking=False) is True
+    monkeypatch.setattr(
+        "policyengine_household_failover.cloud_run_gateway."
+        "_MODAL_EXECUTOR_SEMAPHORE",
+        drained,
+    )
+    client = _client(
+        clock=lambda: clock[0],
+        readiness_saturation_seconds=30.0,
+        liveness_saturation_seconds=120.0,
+    )
+
+    try:
+        response = client.post("/us/calculate", json={"household": {}})
+        assert response.status_code == 503
+        clock[0] = 135.0
+        assert client.get("/readiness_check").status_code == 503
+        assert client.get("/liveness_check").status_code == 200
+    finally:
+        drained.release()
+
+    # Once a permit frees and a Modal call completes, saturation clears and
+    # readiness immediately recovers.
+    recovered = client.post("/us/calculate", json={"household": {}})
+    assert recovered.status_code == 200
+    assert recovered.headers["X-PolicyEngine-Backend"] == "modal"
+    assert client.get("/readiness_check").status_code == 200
+    assert client.get("/liveness_check").status_code == 200
+
+
+def test_abandoned_async_tasks_fail_readiness_and_liveness_after_thresholds(
+    monkeypatch,
+):
+    abandoned_seconds = [0.0]
+    monkeypatch.setattr(
+        "policyengine_household_failover.cloud_run_gateway."
+        "modal_async_abandoned_duration",
+        lambda: abandoned_seconds[0],
+    )
+    client = _client(
+        readiness_saturation_seconds=30.0,
+        liveness_saturation_seconds=120.0,
+    )
+
+    assert client.get("/readiness_check").status_code == 200
+    assert client.get("/liveness_check").status_code == 200
+
+    abandoned_seconds[0] = 35.0
+    readiness = client.get("/readiness_check")
+    assert readiness.status_code == 503
+    assert "abandoned tasks" in readiness.get_json()["message"]
+    assert client.get("/liveness_check").status_code == 200
+
+    abandoned_seconds[0] = 125.0
+    liveness = client.get("/liveness_check")
+    assert liveness.status_code == 503
+    assert "abandoned tasks" in liveness.get_json()["message"]
+
+    abandoned_seconds[0] = 0.0
+    assert client.get("/readiness_check").status_code == 200
+    assert client.get("/liveness_check").status_code == 200

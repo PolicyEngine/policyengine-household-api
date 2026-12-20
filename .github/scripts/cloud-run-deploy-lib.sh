@@ -271,24 +271,41 @@ apply_startup_probe() {
   # master satisfies before workers finish booting — a crash-looping app can
   # deploy "successfully" without this. `services replace` waits for the new
   # revision to become ready, so a failing probe fails this deploy script.
+  # Optional arguments 5-8 also attach an HTTP livenessProbe in the same
+  # service replace round-trip so Cloud Run recycles a wedged container.
   local service="${1:?service is required}"
   local period_seconds="${2:?period seconds is required}"
   local timeout_seconds="${3:?timeout seconds is required}"
   local failure_threshold="${4:?failure threshold is required}"
+  local liveness_path="${5:-}"
+  local liveness_period_seconds="${6:-}"
+  local liveness_timeout_seconds="${7:-}"
+  local liveness_failure_threshold="${8:-}"
   local service_yaml
+  local probe_args
 
   service_yaml="$(mktemp)"
   "${gcloud_bin}" run services describe "${service}" \
     --region "${region}" \
     --project "${project}" \
     --format export > "${service_yaml}"
-  "${uv_bin}" run python "${startup_probe_script}" \
-    --input-yaml "${service_yaml}" \
-    --output-yaml "${service_yaml}" \
-    --path /liveness_check \
-    --period-seconds "${period_seconds}" \
-    --timeout-seconds "${timeout_seconds}" \
+  probe_args=(
+    --input-yaml "${service_yaml}"
+    --output-yaml "${service_yaml}"
+    --path /liveness_check
+    --period-seconds "${period_seconds}"
+    --timeout-seconds "${timeout_seconds}"
     --failure-threshold "${failure_threshold}"
+  )
+  if [ -n "${liveness_path}" ]; then
+    probe_args+=(
+      --liveness-path "${liveness_path}"
+      --liveness-period-seconds "${liveness_period_seconds}"
+      --liveness-timeout-seconds "${liveness_timeout_seconds}"
+      --liveness-failure-threshold "${liveness_failure_threshold}"
+    )
+  fi
+  "${uv_bin}" run python "${startup_probe_script}" "${probe_args[@]}"
   "${gcloud_bin}" run services replace "${service_yaml}" \
     --region "${region}" \
     --project "${project}" \

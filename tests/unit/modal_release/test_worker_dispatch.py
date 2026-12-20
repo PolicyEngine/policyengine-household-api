@@ -1,7 +1,13 @@
+import threading
+import time
+
 from flask import Flask, Response, request
 import modal
+import pytest
 
 from policyengine_household_common.worker_dispatch import (
+    _ModalAsyncRunner,
+    call_modal_function,
     call_modal_worker_dispatch,
     dispatch_to_flask_app,
 )
@@ -9,6 +15,11 @@ from policyengine_household_common.routing_metadata import (
     MODAL_ROUTING_PAYLOAD_KEY,
     REQUESTED_VERSION_ENVIRON_KEY,
     RESOLVED_CHANNEL_ENVIRON_KEY,
+)
+from tests.fixtures.modal_fakes import (
+    FakeModalNotFoundError,
+    FakeWorkerDispatch,
+    install_fake_modal,
 )
 
 
@@ -230,3 +241,155 @@ def test_call_modal_worker_dispatch_supports_legacy_function(monkeypatch):
         "function_name": "handle_household_request",
         "payload": payload,
     }
+
+
+def test_call_modal_worker_dispatch_uses_canonical_remote_aio_when_timed(
+    monkeypatch,
+):
+    worker = FakeWorkerDispatch(
+        results=[{"status_code": 200, "body": b"OK", "headers": []}],
+        expected_app_name="frontier-app",
+        expected_environment_name="testing",
+    )
+    install_fake_modal(monkeypatch, worker)
+
+    result = call_modal_worker_dispatch(
+        "frontier-app",
+        {
+            "method": "GET",
+            "path": "/liveness_check",
+            "query_string": "",
+            "headers": {},
+            "body": b"",
+        },
+        environment_name="testing",
+        timeout_seconds=1.0,
+    )
+
+    assert result["status_code"] == 200
+    assert worker.async_calls == 1
+    assert worker.sync_calls == 0
+
+
+def test_call_modal_worker_dispatch_cancels_hung_remote_aio(monkeypatch):
+    worker = FakeWorkerDispatch(
+        results=[{"status_code": 200, "body": b"OK", "headers": []}],
+        hang_remote=True,
+    )
+    install_fake_modal(monkeypatch, worker)
+
+    with pytest.raises(TimeoutError):
+        call_modal_worker_dispatch(
+            "frontier-app",
+            {
+                "method": "GET",
+                "path": "/liveness_check",
+                "query_string": "",
+                "headers": {},
+                "body": b"",
+            },
+            timeout_seconds=0.03,
+        )
+
+    assert worker.remote_started.is_set()
+    assert worker.remote_cancelled.wait(timeout=1.0)
+
+
+def test_call_modal_function_enforces_hard_deadline_on_cancel_resistant_work(
+    monkeypatch,
+):
+    clock = [100.0]
+    runner = _ModalAsyncRunner(time_source=lambda: clock[0])
+    monkeypatch.setattr(
+        "policyengine_household_common.worker_dispatch._MODAL_ASYNC_RUNNER",
+        runner,
+    )
+    release = threading.Event()
+    worker = FakeWorkerDispatch(
+        results=[{"status_code": 200, "body": b"OK", "headers": []}],
+        hang_remote=True,
+        resist_cancel=True,
+        release_hang_event=release,
+    )
+    install_fake_modal(monkeypatch, worker)
+
+    started_at = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError, match="did not unwind"):
+            call_modal_worker_dispatch(
+                "frontier-app",
+                {
+                    "method": "GET",
+                    "path": "/liveness_check",
+                    "query_string": "",
+                    "headers": {},
+                    "body": b"",
+                },
+                timeout_seconds=0.02,
+            )
+        elapsed = time.monotonic() - started_at
+        assert elapsed < 1.0
+        assert worker.remote_started.is_set()
+        assert worker.remote_cancelled.wait(timeout=1.0)
+        assert runner.abandoned_call_count() == 1
+        clock[0] = 135.0
+        assert runner.abandoned_duration() == 35.0
+    finally:
+        release.set()
+
+    deadline = time.monotonic() + 2.0
+    while runner.abandoned_call_count() > 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert runner.abandoned_call_count() == 0
+    assert runner.abandoned_duration() == 0.0
+
+
+def test_call_modal_function_rejects_non_positive_timeout():
+    called = []
+
+    class DummyFn:
+        def remote(self):
+            called.append(True)
+
+    with pytest.raises(TimeoutError):
+        call_modal_function(DummyFn(), timeout_seconds=0.0)
+    assert called == []
+
+
+def test_call_modal_worker_dispatch_shares_deadline_with_legacy_fallback(
+    monkeypatch,
+):
+    recorded_timeouts = []
+    worker = FakeWorkerDispatch(
+        results=[{"status_code": 200, "body": b"OK", "headers": []}],
+        cls_lookup_error=FakeModalNotFoundError("no class"),
+    )
+    install_fake_modal(monkeypatch, worker)
+
+    from policyengine_household_common import worker_dispatch
+
+    real_call = worker_dispatch.call_modal_function
+
+    def spy(function, *args, timeout_seconds=None, **kwargs):
+        recorded_timeouts.append(timeout_seconds)
+        return real_call(
+            function, *args, timeout_seconds=timeout_seconds, **kwargs
+        )
+
+    monkeypatch.setattr(worker_dispatch, "call_modal_function", spy)
+
+    result = call_modal_worker_dispatch(
+        "legacy-app",
+        {
+            "method": "GET",
+            "path": "/liveness_check",
+            "query_string": "",
+            "headers": {},
+            "body": b"",
+        },
+        timeout_seconds=2.0,
+    )
+
+    assert result["status_code"] == 200
+    assert len(recorded_timeouts) == 1
+    assert 0 < recorded_timeouts[0] <= 2.0

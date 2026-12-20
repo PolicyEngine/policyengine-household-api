@@ -34,7 +34,20 @@ Use this circuit policy unless a PR explicitly changes it:
 - Treat a channel as a fallback candidate after elevated local Modal failure
   evidence crosses the configured sliding-window threshold. Defaults are 10
   Modal failures, a 50% failure rate, and a 60-second window.
-- Open the channel circuit only when the independent Modal canary also fails.
+- At that first threshold, open the channel circuit immediately when the
+  independent Modal canary also fails.
+- If the canary disagrees (passes or its probe executor is saturated) while
+  request-path Modal failures continue accumulating past the higher
+  unconfirmed threshold (default 20 failures at >=50% rate in the window), or
+  if the Modal request executor stays continuously saturated past the
+  readiness saturation threshold (default 30s), open the channel circuit so a
+  partial control-plane black-hole still fails over to Cloud Run instead of
+  returning `503` with `primary_state=healthy` indefinitely (#1633).
+- Keep Modal dispatch calls strictly deadline-bounded inside the Modal SDK
+  via canonical `remote.aio()` under `asyncio.timeout()` plus a hard
+  synchronous `future.result()` deadline with bounded cancellation grace, so
+  a hung or cancellation-resistant Modal call always frees its executor
+  thread and semaphore permit.
 - Deploy the Modal canary with the Modal release pathway. It must stay tiny:
   no household API imports, country packages, Cloud SQL, GCS, Auth0,
   analytics, or secrets.
@@ -220,10 +233,20 @@ before either integration-test lane, and the failover deploy consumes the
 deployed writer URL via `HOUSEHOLD_ANALYTICS_WRITER_URL`. Analytics database
 migrations run first in the dedicated `migrate-analytics-db` jobs.
 
-## Startup probes
+## Startup and liveness probes
 
 Every Cloud Run service (gateway, workers, analytics writer) deploys with an
 HTTP startup probe against `/liveness_check`, applied by
 `cloud_run_apply_startup_probe.py` via a describe/patch/replace round trip.
 A revision whose app cannot serve HTTP fails its own deploy job; do not
 remove the probes in favor of the default TCP port check.
+
+The Cloud Run gateway additionally deploys with an HTTP `livenessProbe` on
+`/liveness_check` (30s period, 5s timeout, failure threshold 3) and exposes
+sustained local wedge state on both `/readiness_check` (default 30s
+continuous Modal executor saturation or stuck abandoned async tasks) and
+`/liveness_check` (default 120s, strictly above the 90s request timeout).
+Both probes stay `200 OK` during transient bursts, normal cold starts, and
+active Cloud Run failover while Modal is down, so Cloud Run recycles a
+wedged `min-instances=1` container without crash-looping during legitimate
+traffic spikes or Modal outages.

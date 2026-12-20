@@ -74,10 +74,13 @@ def test_cloud_run_deploy_failover_deploys_workers_manifest_and_gateway(
         "HOUSEHOLD_FAILOVER_MODAL_CANARY_FUNCTION_NAME": "ping",
         "HOUSEHOLD_FAILOVER_MODAL_CANARY_TIMEOUT_SECONDS": "4",
         "HOUSEHOLD_FAILOVER_MODAL_FAILURE_MIN_COUNT": "10",
+        "HOUSEHOLD_FAILOVER_MODAL_UNCONFIRMED_FAILURE_MIN_COUNT": "20",
         "HOUSEHOLD_FAILOVER_MODAL_FAILURE_RATE": "0.5",
         "HOUSEHOLD_FAILOVER_MODAL_FAILURE_WINDOW_SECONDS": "60",
         "HOUSEHOLD_FAILOVER_MODAL_MIN_OPEN_SECONDS": "60",
         "HOUSEHOLD_FAILOVER_MODAL_RECOVERY_SUCCESSES": "3",
+        "HOUSEHOLD_FAILOVER_READINESS_SATURATION_SECONDS": "30",
+        "HOUSEHOLD_FAILOVER_LIVENESS_SATURATION_SECONDS": "120",
         "HOUSEHOLD_FAILOVER_SLACK_WEBHOOK_URL": "https://example.com/webhook",
         "HOUSEHOLD_FAILOVER_SLACK_TIMEOUT_SECONDS": "2",
         "HOUSEHOLD_FAILOVER_SLACK_COOLDOWN_SECONDS": "300",
@@ -176,10 +179,13 @@ def test_cloud_run_deploy_failover_deploys_workers_manifest_and_gateway(
     assert (
         log.count(
             "--path /liveness_check --period-seconds 2 "
-            "--timeout-seconds 2 --failure-threshold 30"
+            "--timeout-seconds 2 --failure-threshold 30 "
+            "--liveness-path /liveness_check --liveness-period-seconds 30 "
+            "--liveness-timeout-seconds 5 --liveness-failure-threshold 3"
         )
         == 1
     )
+    assert log.count("--liveness-path") == 1
     # 2 worker scaling replaces + 2 worker probe replaces + 1 gateway probe.
     assert log.count("gcloud run services replace") == 5
     assert "--env-vars-file=" in log
@@ -210,10 +216,13 @@ def test_cloud_run_deploy_failover_deploys_workers_manifest_and_gateway(
     assert "HOUSEHOLD_FAILOVER_MODAL_CANARY_FUNCTION_NAME: |-" in log
     assert "HOUSEHOLD_FAILOVER_MODAL_CANARY_TIMEOUT_SECONDS: |-" in log
     assert "HOUSEHOLD_FAILOVER_MODAL_FAILURE_MIN_COUNT: |-" in log
+    assert "HOUSEHOLD_FAILOVER_MODAL_UNCONFIRMED_FAILURE_MIN_COUNT: |-" in log
     assert "HOUSEHOLD_FAILOVER_MODAL_FAILURE_RATE: |-" in log
     assert "HOUSEHOLD_FAILOVER_MODAL_FAILURE_WINDOW_SECONDS: |-" in log
     assert "HOUSEHOLD_FAILOVER_MODAL_MIN_OPEN_SECONDS: |-" in log
     assert "HOUSEHOLD_FAILOVER_MODAL_RECOVERY_SUCCESSES: |-" in log
+    assert "HOUSEHOLD_FAILOVER_READINESS_SATURATION_SECONDS: |-" in log
+    assert "HOUSEHOLD_FAILOVER_LIVENESS_SATURATION_SECONDS: |-" in log
     assert "HOUSEHOLD_FAILOVER_CLOUD_RUN_WORKER_TIMEOUT_SECONDS: |-" in log
     assert "  900" in log
     assert "HOUSEHOLD_FAILOVER_SLACK_TIMEOUT_SECONDS: |-" in log
