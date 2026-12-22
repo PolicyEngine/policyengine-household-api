@@ -56,17 +56,42 @@ gateway returns HTTP `503 Service Unavailable`, includes `Retry-After: 10`,
 and returns JSON with code `backend_unavailable`. Do not invent custom HTTP
 status codes such as 529.
 
-A gateway process is stuck when eight Modal requests are still running more
-than 60 seconds after their callers timed out. On the next Modal failure or
-full pool, if both circuits are closed, look for `gateway_process_restarting`
-and its `stuck_calls` count. The worker sends itself SIGTERM to drain. The
-other worker serves alone until Gunicorn starts the replacement. From the
-eighth hang, budget 90 + 60 + 45 = 195 seconds for request timeout, grace
-and forced exit, plus time to the next failed request and worker startup.
-There is no fixed upper bound if traffic pauses, a circuit stays open or
-startup stalls. Persistent hangs can repeat the event just over 195 seconds
-apart in one worker slot (including forced exit, plus startup). The two
-workers can restart independently, even simultaneously.
+### Stuck Modal calls
+
+Each gateway process has 32 slots for Modal calls, and a call that never
+returns keeps its slot. The gateway gives up on a call after 90 seconds. If the
+call is still running 300 seconds after that, it counts as stuck. Modal ends a
+call that has run for 300 seconds, so a healthy call that starts within the
+first 90 seconds is not counted.
+Keep `MODAL_STUCK_SECONDS` in `cloud_run_gateway.py` at least as long as
+`timeout` in `worker_app.py`; a test checks this.
+
+When eight calls are stuck, the process replaces itself at the next Modal
+failure or full pool, unless a circuit is open and in use: the failing
+channel's, or another channel's that had a request in the last 300 seconds. A
+new process would send that channel's requests to Modal again. An idle channel
+does not count, because a circuit closes only when its channel gets requests.
+Look for the event `gateway_process_restarting` and its `stuck_calls` count. It
+is logged at INFO level and sends no Slack alert. Gunicorn then logs that the
+worker `exited with code 1`.
+
+- The process stops taking new connections and Gunicorn starts its drain. Open
+  requests get up to 30 seconds. One that needs longer is cut off.
+- The process ends as soon as the drain is over, because `worker_exit` in
+  `gunicorn_config.py` ends it. Without that, Python would wait for the stuck
+  calls. A 45-second timer is the last resort.
+- The other process serves alone until Gunicorn has started the replacement.
+  Each process decides for itself, so both can restart at the same time. New
+  requests then wait for the first replacement.
+- From the eighth hang, budget 90 + 300 + 30 = 420 seconds to give up, count
+  the calls as stuck and drain. Add the time to the next failed request and
+  the start of the new process. There is no upper limit if traffic pauses or
+  an open circuit stays in use.
+- If calls keep hanging, the replacement can restart too, but not within 390
+  seconds of its first call.
+- The new process starts with both circuits closed and with rate limit counts
+  at zero. If an idle channel was on its fallback worker, its next requests go
+  to Modal until enough of them fail again.
 
 ## Deployment Workflow
 

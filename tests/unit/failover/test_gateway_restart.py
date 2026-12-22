@@ -2,17 +2,79 @@ import concurrent.futures
 from contextlib import suppress
 import http.client
 import os
+from pathlib import Path
 import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
+import types
 
 from flask import Response, request
+import gunicorn.config
 import pytest
 
 from policyengine_household_failover import cloud_run_gateway as gateway
+from policyengine_household_failover import gunicorn_config
+
+
+START_SCRIPT = Path(__file__).parents[3] / "gcp/cloud_run/gateway_start.sh"
+
+
+def start_script_config(tmp_path):
+    """Return the ``--config`` value the start script gives Gunicorn."""
+    fake = tmp_path / "gunicorn"
+    fake.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    fake.chmod(0o755)
+    path = f"{tmp_path}{os.pathsep}{os.environ['PATH']}"
+    args = subprocess.run(
+        ["bash", str(START_SCRIPT)],
+        env={**os.environ, "PATH": path},
+        check=True,
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout.splitlines()
+    return args[args.index("--config") + 1]
+
+
+@pytest.mark.parametrize(
+    "restarting,booted,expected",
+    [
+        (True, True, [1]),
+        # An ordinary stop.
+        (False, True, []),
+        # The gateway failed to load.
+        (True, False, []),
+    ],
+)
+def test_worker_exit_ends_only_a_restarting_process(
+    monkeypatch, restarting, booted, expected
+):
+    codes = []
+    monkeypatch.setattr(gateway, "_restarting", restarting)
+    monkeypatch.setattr(os, "_exit", codes.append)
+    gunicorn_config.worker_exit(None, types.SimpleNamespace(booted=booted))
+    assert codes == expected
+
+
+def test_last_resort_comes_after_the_drain():
+    assert (
+        gateway.RESTART_EXIT_SECONDS
+        > gunicorn.config.Config().graceful_timeout
+    )
+
+
+def test_restart_has_a_last_resort(monkeypatch):
+    """A timer ends the process if Gunicorn never does."""
+    sent = []
+    ended = threading.Event()
+    monkeypatch.setattr(gateway, "RESTART_EXIT_SECONDS", 0.01)
+    monkeypatch.setattr(os, "kill", lambda *args: sent.append(args))
+    monkeypatch.setattr(os, "_exit", lambda code: ended.set())
+    gateway._restart_process()
+    assert sent == [(os.getpid(), signal.SIGTERM)]
+    assert ended.wait(5)
 
 
 def make_app():
@@ -20,7 +82,6 @@ def make_app():
 
     gateway.MODAL_STUCK_CALL_LIMIT = gateway.MODAL_EXECUTOR_MAX_WORKERS
     gateway.MODAL_STUCK_SECONDS = 0.05
-    gateway.RESTART_EXIT_SECONDS = 1.5
     started = threading.Event()
     triggered = threading.Event()
 
@@ -62,7 +123,14 @@ def make_app():
 
 
 @pytest.mark.timeout(20)
-def test_gateway_worker_replaced(capfd):
+def test_gateway_worker_replaced(capfd, tmp_path):
+    """A stuck process ends with its drain, and a new one takes over.
+
+    The 45-second last resort stays as it is, so requests here run out of
+    time if the process doesn't end by itself.
+    """
+    config = start_script_config(tmp_path)
+
     def get(path):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=6)
         try:
@@ -82,6 +150,8 @@ def test_gateway_worker_replaced(capfd):
                 sys.executable,
                 "-m",
                 "gunicorn",
+                "--config",
+                config,
                 "-b",
                 f"fd://{fd}",
                 "-k",

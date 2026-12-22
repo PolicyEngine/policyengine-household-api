@@ -115,11 +115,22 @@ CLOUD_RUN_WORKER_TIMEOUT_SECONDS = 180.0
 # out of memory and failing every request in progress on the instance.
 FALLBACK_WORKER_REPLY_LIMIT_BYTES = 64 * 1024 * 1024
 MODAL_EXECUTOR_MAX_WORKERS = 32
-# Losing a quarter of the pool leaves room to drain before saturation.
+# A quarter of the pool. With fewer stuck calls, enough slots are left.
 MODAL_STUCK_CALL_LIMIT = 8
-# Give slow calculations another minute to release their slots.
-MODAL_STUCK_SECONDS = 60
-# Allow Gunicorn's default 30-second graceful drain to finish first.
+# A call counts as stuck when it is still running this long after the gateway
+# gave up on it. Modal lets one call run for 300 seconds ("timeout" in
+# policyengine_household_modal/worker_app.py), so a slow but healthy call has
+# ended by then. Modal's limit leaves out the wait for a container to start.
+# The gateway's own request timeout (90 seconds by default) comes on top of
+# these 300 seconds and covers that wait, so a shorter request timeout leaves
+# less room for a slow start. If Modal's limit is raised above this number, a
+# test in test_worker_app.py fails.
+MODAL_STUCK_SECONDS = 300
+# A channel on its backup holds back a restart while it still gets requests.
+# With none for this long, it is idle and no longer does.
+BACKUP_IDLE_SECONDS = 300
+# The last resort. A restarting process normally ends with Gunicorn's drain,
+# which takes at most 30 seconds.
 RESTART_EXIT_SECONDS = 45
 MODAL_PROBE_EXECUTOR_MAX_WORKERS = 8
 
@@ -207,9 +218,18 @@ class CircuitRegistry:
     def is_open(self, channel: str) -> bool:
         return self.state(channel).is_open
 
-    def any_open(self) -> bool:
+    def backup_in_use(self, channel: str) -> bool:
+        """Whether ``channel``, or any channel with recent requests, is on its
+        backup. An open circuit is probed only when a request comes in, so
+        its last probe shows when it was last used."""
         with self._lock:
-            return any(c.is_open for c in self._circuits.values())
+            now = self._time()
+            return self._circuits[channel].is_open or any(
+                c.is_open
+                and now - max(c.opened_at, c.last_probe_at)
+                < BACKUP_IDLE_SECONDS
+                for c in self._circuits.values()
+            )
 
     def should_probe(self, channel: str) -> bool:
         circuit = self.state(channel)
@@ -389,8 +409,11 @@ class GcsFailoverManifestLoader:
         return json.loads(blob.download_as_text())
 
 
+# Modal calls still running after the gateway gave up on them, with the time
+# it gave up.
 _timed_out: dict[concurrent.futures.Future, float] = {}
 _restart_lock = threading.Lock()
+# True once this process has asked for its own replacement.
 _restarting = False
 
 
@@ -400,19 +423,42 @@ def _forget_call(future: concurrent.futures.Future) -> None:
 
 
 def _restart_process() -> None:
-    # Python joins executor threads on exit, even after Gunicorn drains.
+    # SIGTERM starts Gunicorn's drain. When the drain is over, Gunicorn calls
+    # end_process_if_restarting. The timer is there in case it never does.
     timer = threading.Timer(RESTART_EXIT_SECONDS, os._exit, args=(1,))
     timer.daemon = True
     timer.start()
     os.kill(os.getpid(), signal.SIGTERM)
 
 
+def end_process_if_restarting() -> None:
+    """End this process now if it asked for its own replacement.
+
+    A normal exit waits for every thread, and a stuck call's thread never
+    ends. Until the process is gone, Gunicorn doesn't start its replacement.
+    """
+    if _restarting:
+        os._exit(1)
+
+
 def _check_for_restart(
-    circuits: CircuitRegistry, restart: Callable[[], None]
+    circuits: CircuitRegistry, channel: str, restart: Callable[[], None]
 ) -> None:
+    """Replace this process if too many of its Modal calls are stuck.
+
+    ``channel`` is the channel of the request that just failed. The restart
+    waits while that channel, or another one that still gets requests, is on
+    its backup: the new process would send those requests to Modal again,
+    and during an outage the restarts would repeat. An idle channel doesn't
+    count. It switches back only when it gets requests, so it could block
+    the restart for days.
+
+    A restart loses what this process holds in memory: an idle channel's
+    switch to its backup, and the rate limit counts.
+    """
     global _restarting
     with _restart_lock:
-        if _restarting or circuits.any_open():
+        if _restarting or circuits.backup_in_use(channel):
             return
         cutoff = time.monotonic() - MODAL_STUCK_SECONDS
         stuck = sum(
@@ -925,7 +971,7 @@ def _route_to_backend(
                     payload,
                     call_fallback=call_fallback,
                 )
-    _check_for_restart(circuits, restart_process)
+    _check_for_restart(circuits, resolved.channel, restart_process)
     return _backend_unavailable_response(resolved), "none"
 
 

@@ -1640,6 +1640,7 @@ def restart_case(monkeypatch):
     events = []
     restarts = []
     futures = []
+    during_call = []
     circuits = CircuitRegistry()
 
     def record(event, **fields):
@@ -1647,6 +1648,8 @@ def restart_case(monkeypatch):
             events.append(fields)
 
     def fail(*args):
+        for action in during_call:
+            action()
         raise ModalBackendUnavailable()
 
     def hang(count, *, probe=False, race=False):
@@ -1694,6 +1697,7 @@ def restart_case(monkeypatch):
             ),
             circuits=circuits,
             futures=futures,
+            during_call=during_call,
             events=events,
             restarts=restarts,
         )
@@ -1705,7 +1709,14 @@ def restart_case(monkeypatch):
 
 @pytest.mark.parametrize(
     "count,age,expected",
-    [(8, 61, True), (8, 59, False), (8, 60, False), (7, 3600, False)],
+    [
+        (8, 301, True),
+        (8, 300, False),
+        # A healthy call that takes the full 300 seconds Modal allows. The
+        # gateway gave up on it after 90, so 210 are left.
+        (8, 210, False),
+        (7, 3600, False),
+    ],
 )
 def test_restart_threshold(restart_case, count, age, expected):
     case = restart_case
@@ -1727,7 +1738,7 @@ def test_restart_forgets_completed_call(restart_case, race):
     if not race:
         case.futures[-1].set_result(None)
     assert len(gateway._timed_out) == 7
-    case.clock[0] = 61
+    case.clock[0] = 301
     case.fail()
     assert not case.restarts
     case.hang(gateway.MODAL_EXECUTOR_MAX_WORKERS - 7)
@@ -1736,30 +1747,57 @@ def test_restart_forgets_completed_call(restart_case, race):
 def test_restart_ignores_probes(restart_case):
     case = restart_case
     case.hang(8, probe=True)
-    case.clock[0] = 61
+    case.clock[0] = 301
     case.fail()
     assert not case.restarts
 
 
 @pytest.mark.parametrize("channel", ["current", "frontier"])
-def test_restart_waits_for_both_circuits(restart_case, channel):
+def test_restart_waits_for_failing_channel(restart_case, channel):
     case = restart_case
     case.hang(8)
-    case.clock[0] = 61
-    case.circuits.open(channel)
-    other = "frontier" if channel == "current" else "current"
-    assert case.fail(other).status_code == 503
+    case.clock[0] = 301
+    # Another request switches the channel to the backup during this call.
+    case.during_call.append(lambda: case.circuits.open(channel))
+    assert case.fail(channel).status_code == 503
     assert not case.restarts
-    policy = ModalCircuitPolicy(recovery_successes=1)
-    case.circuits.record_recovery_success(channel, policy)
-    case.fail()
-    assert case.restarts == [True]
+
+
+@pytest.mark.parametrize(
+    "failing,switched", [("current", "frontier"), ("frontier", "current")]
+)
+@pytest.mark.parametrize(
+    "opened,probed,expected",
+    [
+        # Switched a moment ago, with no request on it since.
+        (999, None, False),
+        # Switched long ago and still getting requests. A new process would
+        # send them to Modal again.
+        (0, 701, False),
+        # Switched long ago and idle.
+        (0, 700, True),
+        (0, None, True),
+    ],
+)
+def test_restart_waits_for_other_channel_only_while_in_use(
+    restart_case, failing, switched, opened, probed, expected
+):
+    case = restart_case
+    case.hang(8)
+    case.clock[0] = opened
+    case.circuits.open(switched)
+    if probed is not None:
+        case.clock[0] = probed
+        case.circuits.record_probe_attempt(switched)
+    case.clock[0] = 1000
+    assert case.fail(failing).status_code == 503
+    assert len(case.restarts) == int(expected)
 
 
 def test_restart_once_on_concurrent_saturation(restart_case):
     case = restart_case
     case.hang(gateway.MODAL_EXECUTOR_MAX_WORKERS)
-    case.clock[0] = 61
+    case.clock[0] = 301
     barrier = threading.Barrier(12)
 
     def request():

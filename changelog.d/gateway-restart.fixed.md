@@ -1,1 +1,1 @@
-Replace a gateway worker when stuck Modal calls keep taking up request slots.
+Replace a gateway process when eight of its Modal calls are stuck, so hung calls can't hold its request slots forever.
