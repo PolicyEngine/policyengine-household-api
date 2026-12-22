@@ -7,6 +7,7 @@ import http.client
 import json
 import logging
 import os
+import signal
 import threading
 import time
 from typing import Any, Callable
@@ -114,6 +115,12 @@ CLOUD_RUN_WORKER_TIMEOUT_SECONDS = 180.0
 # out of memory and failing every request in progress on the instance.
 FALLBACK_WORKER_REPLY_LIMIT_BYTES = 64 * 1024 * 1024
 MODAL_EXECUTOR_MAX_WORKERS = 32
+# Losing a quarter of the pool leaves room to drain before saturation.
+MODAL_STUCK_CALL_LIMIT = 8
+# Give slow calculations another minute to release their slots.
+MODAL_STUCK_SECONDS = 60
+# Allow Gunicorn's default 30-second graceful drain to finish first.
+RESTART_EXIT_SECONDS = 45
 MODAL_PROBE_EXECUTOR_MAX_WORKERS = 8
 
 # Real user requests to Modal run on this executor. Saturating it is a local
@@ -199,6 +206,10 @@ class CircuitRegistry:
 
     def is_open(self, channel: str) -> bool:
         return self.state(channel).is_open
+
+    def any_open(self) -> bool:
+        with self._lock:
+            return any(c.is_open for c in self._circuits.values())
 
     def should_probe(self, channel: str) -> bool:
         circuit = self.state(channel)
@@ -378,6 +389,43 @@ class GcsFailoverManifestLoader:
         return json.loads(blob.download_as_text())
 
 
+_timed_out: dict[concurrent.futures.Future, float] = {}
+_restart_lock = threading.Lock()
+_restarting = False
+
+
+def _forget_call(future: concurrent.futures.Future) -> None:
+    with _restart_lock:
+        _timed_out.pop(future, None)
+
+
+def _restart_process() -> None:
+    # Python joins executor threads on exit, even after Gunicorn drains.
+    timer = threading.Timer(RESTART_EXIT_SECONDS, os._exit, args=(1,))
+    timer.daemon = True
+    timer.start()
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+def _check_for_restart(
+    circuits: CircuitRegistry, restart: Callable[[], None]
+) -> None:
+    global _restarting
+    with _restart_lock:
+        if _restarting or circuits.any_open():
+            return
+        cutoff = time.monotonic() - MODAL_STUCK_SECONDS
+        stuck = sum(
+            at < cutoff and future.running()
+            for future, at in _timed_out.items()
+        )
+        if stuck < MODAL_STUCK_CALL_LIMIT:
+            return
+        _restarting = True
+    record_event("gateway_process_restarting", stuck_calls=stuck)
+    restart()
+
+
 def create_gateway_app(
     *,
     manifest_loader: Callable[[], dict[str, Any]] | None = None,
@@ -397,6 +445,7 @@ def create_gateway_app(
     modal_canary_timeout_seconds: float | None = None,
     client_id_attributor: Callable[[str | None], str | None] | None = None,
     rate_limit_config: GatewayRateLimitConfig | None = None,
+    restart_process: Callable[[], None] | None = None,
 ) -> Flask:
     app = Flask(__name__)
     init_observability(app, service_role="failover_gateway")
@@ -569,6 +618,7 @@ def create_gateway_app(
                 call_fallback=call_fallback,
                 check_modal_status=check_modal_status,
                 warm_fallback=warm_fallback,
+                restart_process=restart_process or _restart_process,
                 modal_request_timeout_seconds=request_timeout,
                 modal_probe_timeout_seconds=probe_timeout,
                 modal_canary_timeout_seconds=canary_timeout,
@@ -781,6 +831,7 @@ def _route_to_backend(
     ],
     check_modal_status: Callable[[], dict[str, Any]],
     warm_fallback: Callable[[ResolvedFailoverChannel], None],
+    restart_process: Callable[[], None],
     modal_request_timeout_seconds: float,
     modal_probe_timeout_seconds: float,
     modal_canary_timeout_seconds: float,
@@ -840,16 +891,15 @@ def _route_to_backend(
             channel=resolved.channel,
             backend="none",
         )
-        return _backend_unavailable_response(resolved), "none"
     except ModalBackendUnavailable:
         record_event(
             "modal_request_failed",
             channel=resolved.channel,
             backend="modal",
         )
-        if force_backend == "modal":
-            return _backend_unavailable_response(resolved), "none"
-        if circuits.record_failure(resolved.channel, policy):
+        if force_backend != "modal" and circuits.record_failure(
+            resolved.channel, policy
+        ):
             _log_modal_status_after_threshold(
                 resolved.channel,
                 circuits=circuits,
@@ -875,7 +925,8 @@ def _route_to_backend(
                     payload,
                     call_fallback=call_fallback,
                 )
-        return _backend_unavailable_response(resolved), "none"
+    _check_for_restart(circuits, restart_process)
+    return _backend_unavailable_response(resolved), "none"
 
 
 def _refresh_modal_circuit(
@@ -1147,6 +1198,11 @@ def _run_modal_operation(
         return future.result(timeout=timeout_seconds)
     except concurrent.futures.TimeoutError as exc:
         future.cancel()
+        if executor is _MODAL_EXECUTOR and future.running():
+            with _restart_lock:
+                _timed_out[future] = time.monotonic()
+            # Runs immediately if completion raced with registration.
+            future.add_done_callback(_forget_call)
         raise ModalBackendUnavailable(
             f"Modal operation timed out after {timeout_seconds:g}s"
         ) from exc

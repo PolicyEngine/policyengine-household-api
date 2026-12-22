@@ -56,6 +56,18 @@ gateway returns HTTP `503 Service Unavailable`, includes `Retry-After: 10`,
 and returns JSON with code `backend_unavailable`. Do not invent custom HTTP
 status codes such as 529.
 
+A gateway process is stuck when eight Modal requests are still running more
+than 60 seconds after their callers timed out. On the next Modal failure or
+full pool, if both circuits are closed, look for `gateway_process_restarting`
+and its `stuck_calls` count. The worker sends itself SIGTERM to drain. The
+other worker serves alone until Gunicorn starts the replacement. From the
+eighth hang, budget 90 + 60 + 45 = 195 seconds for request timeout, grace
+and forced exit, plus time to the next failed request and worker startup.
+There is no fixed upper bound if traffic pauses, a circuit stays open or
+startup stalls. Persistent hangs can repeat the event just over 195 seconds
+apart in one worker slot (including forced exit, plus startup). The two
+workers can restart independently, even simultaneously.
+
 ## Deployment Workflow
 
 Mirror the existing staged Modal release pathway:

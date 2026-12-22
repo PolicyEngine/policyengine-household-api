@@ -11,6 +11,7 @@ from policyengine_observability import ObservabilityConfig
 from policyengine_observability import ObservabilityRuntime
 from policyengine_observability import RequestObservabilityContext
 
+from policyengine_household_failover import cloud_run_gateway as gateway
 from policyengine_household_failover.cloud_run_gateway import (
     CircuitRegistry,
     FallbackBackendUnavailable,
@@ -1626,3 +1627,173 @@ def _install_fake_modal(
     )
     monkeypatch.setitem(sys.modules, "modal", fake_modal)
     return captured_payloads
+
+
+@pytest.fixture
+def restart_case(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(
+        gateway, "time", types.SimpleNamespace(monotonic=lambda: clock[0])
+    )
+    monkeypatch.setattr(gateway, "_restarting", False)
+    monkeypatch.setattr(gateway, "_timed_out", {})
+    events = []
+    restarts = []
+    futures = []
+    circuits = CircuitRegistry()
+
+    def record(event, **fields):
+        if event == "gateway_process_restarting":
+            events.append(fields)
+
+    def fail(*args):
+        raise ModalBackendUnavailable()
+
+    def hang(count, *, probe=False, race=False):
+        def submit(*args):
+            future = concurrent.futures.Future()
+            future.set_running_or_notify_cancel()
+            futures.append(future)
+            if race:
+                # Complete between the running check and callback registration.
+                def running():
+                    future.set_result(None)
+                    return True
+
+                future.running = running
+            return future
+
+        executor = (
+            gateway._MODAL_PROBE_EXECUTOR if probe else gateway._MODAL_EXECUTOR
+        )
+        run = gateway._run_modal_probe if probe else _run_modal_operation
+        with monkeypatch.context() as patch:
+            patch.setattr(executor, "submit", submit)
+            for _ in range(count):
+                with pytest.raises(ModalBackendUnavailable, match="timed out"):
+                    run(lambda: None, timeout_seconds=0)
+
+    monkeypatch.setattr(gateway, "record_event", record)
+    app = create_gateway_app(
+        manifest_loader=_manifest,
+        modal_request=fail,
+        fallback_request=lambda *args: Response(status=200),
+        modal_health_probe=lambda name: None,
+        modal_canary_probe=lambda: None,
+        modal_status_checker=lambda: {},
+        circuit_registry=circuits,
+        circuit_policy=ModalCircuitPolicy(min_open_seconds=3600),
+        restart_process=lambda: restarts.append(True),
+    )
+    try:
+        yield types.SimpleNamespace(
+            hang=hang,
+            clock=clock,
+            fail=lambda channel="current": app.test_client().post(
+                "/us/calculate", json={"version": channel}
+            ),
+            circuits=circuits,
+            futures=futures,
+            events=events,
+            restarts=restarts,
+        )
+    finally:
+        for future in futures:
+            if not future.done():
+                future.set_result(None)
+
+
+@pytest.mark.parametrize(
+    "count,age,expected",
+    [(8, 61, True), (8, 59, False), (8, 60, False), (7, 3600, False)],
+)
+def test_restart_threshold(restart_case, count, age, expected):
+    case = restart_case
+    case.hang(count)
+    case.clock[0] = age
+    response = case.fail()
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == "10"
+    assert response.json["code"] == "backend_unavailable"
+    assert len(case.restarts) == int(expected)
+    assert case.events == ([{"stuck_calls": 8}] if expected else [])
+
+
+@pytest.mark.parametrize("race", [False, True])
+def test_restart_forgets_completed_call(restart_case, race):
+    case = restart_case
+    case.hang(7)
+    case.hang(1, race=race)
+    if not race:
+        case.futures[-1].set_result(None)
+    assert len(gateway._timed_out) == 7
+    case.clock[0] = 61
+    case.fail()
+    assert not case.restarts
+    case.hang(gateway.MODAL_EXECUTOR_MAX_WORKERS - 7)
+
+
+def test_restart_ignores_probes(restart_case):
+    case = restart_case
+    case.hang(8, probe=True)
+    case.clock[0] = 61
+    case.fail()
+    assert not case.restarts
+
+
+@pytest.mark.parametrize("channel", ["current", "frontier"])
+def test_restart_waits_for_both_circuits(restart_case, channel):
+    case = restart_case
+    case.hang(8)
+    case.clock[0] = 61
+    case.circuits.open(channel)
+    other = "frontier" if channel == "current" else "current"
+    assert case.fail(other).status_code == 503
+    assert not case.restarts
+    policy = ModalCircuitPolicy(recovery_successes=1)
+    case.circuits.record_recovery_success(channel, policy)
+    case.fail()
+    assert case.restarts == [True]
+
+
+def test_restart_once_on_concurrent_saturation(restart_case):
+    case = restart_case
+    case.hang(gateway.MODAL_EXECUTOR_MAX_WORKERS)
+    case.clock[0] = 61
+    barrier = threading.Barrier(12)
+
+    def request():
+        barrier.wait(timeout=5)
+        return case.fail().status_code
+
+    with concurrent.futures.ThreadPoolExecutor(12) as pool:
+        responses = [pool.submit(request) for _ in range(12)]
+        assert all(r.result() == 503 for r in responses)
+    assert case.restarts == [True]
+    assert case.events == [{"stuck_calls": 32}]
+
+
+def test_restart_ignores_calls_still_waiting(restart_case):
+    case = restart_case
+    size = gateway.MODAL_EXECUTOR_MAX_WORKERS
+    started = threading.Barrier(size + 1)
+    release = threading.Event()
+
+    def slow():
+        started.wait(timeout=5)
+        release.wait()
+
+    with concurrent.futures.ThreadPoolExecutor(size) as pool:
+        calls = [
+            pool.submit(_run_modal_operation, slow, timeout_seconds=90)
+            for _ in range(size)
+        ]
+        try:
+            started.wait(timeout=5)
+            case.clock[0] = 3600
+            assert case.fail().status_code == 503
+            assert not case.restarts
+        finally:
+            release.set()
+        for call in calls:
+            call.result()
