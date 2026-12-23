@@ -12,7 +12,6 @@ import re
 
 _LONGEST_TEXT_VALUE = 100
 _TEXT_VALUE = re.compile(r"[\w .,+\-/:&]*")
-_AXES_KEY = "axes"
 _MEMBERS_KEY = "members"
 
 
@@ -26,7 +25,7 @@ def check_household_text(body: bytes) -> None:
     A body that isn't a JSON object is left to the worker, which reads the
     same bytes the same way. Names are not checked, since people name entities
     as they like: keys, and the names under ``members``, every model's one key
-    for a group's people. Axes are left to the worker too.
+    for a group's people.
     """
     if not body:
         return
@@ -38,10 +37,7 @@ def check_household_text(body: bytes) -> None:
         return
     household = payload.get("household")
     if isinstance(household, dict):
-        _check_values(
-            {k: v for k, v in household.items() if k != _AXES_KEY},
-            ("household",),
-        )
+        _check_values(household, ("household",))
 
 
 def _check_values(value, path) -> None:

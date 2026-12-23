@@ -115,3 +115,24 @@ def test__calculate__gives_the_model_numbers(country_id, monkeypatch):
     with pytest.raises(NumberInputError):
         country.calculate({"people": {"you": {"age": {"2026": "abc"}}}})
     assert len(received) == 1
+
+
+@pytest.mark.parametrize("field", ["min", "max", "count", "index", "other"])
+def test__axis_text__is_a_number_but_for_its_name_and_period(field, us_system):
+    axis = {
+        "name": "employment_income",
+        "period": "2026",
+        "min": 0,
+        "max": 9,
+        "count": 2,
+    }
+
+    result = read_number_inputs({"axes": [[axis | {field: "3"}]]}, us_system)
+
+    assert result == {"axes": [[axis | {field: 3}]]}
+    for refused in ("abc", ["abc"], {"2026": "abc"}):
+        with pytest.raises(NumberInputError) as error:
+            read_number_inputs(
+                {"axes": [[axis | {field: refused}]]}, us_system
+            )
+        assert "abc" not in str(error.value)

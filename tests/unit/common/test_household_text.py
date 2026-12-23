@@ -43,6 +43,7 @@ def test__other_text__is_refused(value):
         {"people": {"you": {"age": {"2026": ["abc?"]}}}},
         {"people": {"members": {"age": {"2026": "abc?"}}}},
         {"households": {"home": {"members": [{"age": "abc?"}]}}},
+        {"axes": [[{"name": "age", "min": "abc?", "max": 1, "count": 2}]]},
     ],
 )
 def test__every_household_shape__is_checked(household):
