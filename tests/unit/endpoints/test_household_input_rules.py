@@ -531,7 +531,9 @@ class TestResults:
     ):
         is_adult = COUNTRIES["us"].tax_benefit_system.variables["is_adult"]
         monkeypatch.setattr(is_adult, "requires_computation_after", "is_child")
-        household = _household((("people", "adult", "is_adult"), {"2026": None}))
+        household = _household(
+            (("people", "adult", "is_adult"), {"2026": None})
+        )
 
         body = _post(client, household).get_json()
 
