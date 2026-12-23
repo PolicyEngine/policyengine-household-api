@@ -234,6 +234,31 @@ def test_country_package_install_specs_pin_spm_calculator_for_us_1x():
     ]
 
 
+@pytest.mark.parametrize("us_version", ["2.186.3", "2.230.2"])
+def test_country_package_install_specs_keep_the_core_of_active_releases(
+    us_version,
+):
+    assert country_package_install_specs(
+        {"uk": "2.88.18", "us": us_version}
+    ) == [
+        "policyengine_uk==2.88.18",
+        f"policyengine_us=={us_version}",
+        "policyengine-core==3.40.0",
+    ]
+
+
+@pytest.mark.parametrize(
+    "us_version",
+    ["2.2.3", "2.230.3", "2.239.23", "2.239.23.post1", "2.239.24rc1", "3.0.0"],
+)
+def test_country_package_install_specs_leave_core_alone_for_other_releases(
+    us_version,
+):
+    assert country_package_install_specs({"us": us_version}) == [
+        f"policyengine_us=={us_version}",
+    ]
+
+
 def test_country_package_install_specs_no_companion_pin_for_us_2x():
     assert country_package_install_specs({"uk": "2.88.18", "us": "2.5.0"}) == [
         "policyengine_uk==2.88.18",

@@ -1835,3 +1835,29 @@ def test_restart_ignores_calls_still_waiting(restart_case):
             release.set()
         for call in calls:
             call.result()
+
+
+@pytest.mark.parametrize("path", ["/us/calculate", "/uk/calculate_demo"])
+@pytest.mark.parametrize("version", ["current", "frontier"])
+def test__household_text_in_no_supported_format__reaches_no_worker(
+    path, version
+):
+    calls = []
+
+    def record(*args):
+        calls.append(args)
+        return _json_response({})
+
+    client = _client(modal_request=record, fallback_request=record)
+    household = {"people": {"you": {"age": {"2026": "12 apples!"}}}}
+
+    response = client.post(
+        path, json={"version": version, "household": household}
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["message"] == (
+        "Value at `household/people/you/age/2026` is not in a supported "
+        "format."
+    )
+    assert calls == []

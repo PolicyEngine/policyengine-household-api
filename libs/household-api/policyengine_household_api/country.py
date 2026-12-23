@@ -5,6 +5,7 @@ from policyengine_core.taxbenefitsystems import TaxBenefitSystem
 from policyengine_household_api.constants import COUNTRY_PACKAGE_VERSIONS
 from typing import Union
 from policyengine_household_api.utils.json import get_safe_json
+from policyengine_household_api.utils.number_inputs import read_number_inputs
 from policyengine_core.parameters import (
     ParameterNode,
     Parameter,
@@ -1001,6 +1002,10 @@ class PolicyEngineCountry:
     ):
         reform = self._cast_reform_values(reform)
 
+        # Check the household as it was given: normalizing drops an annual
+        # value whose months are all given.
+        read_number_inputs(household, self.tax_benefit_system)
+
         # Hand a normalized copy to the engine so YEAR-keyed inputs on
         # MONTH-defined variables behave like the hosted v1 API instead of
         # being silently dropped (issue #1489). The normalizer deep-copies
@@ -1013,7 +1018,8 @@ class PolicyEngineCountry:
         )
 
         system, simulation = self._build_simulation(
-            normalized_household, reform
+            read_number_inputs(normalized_household, self.tax_benefit_system),
+            reform,
         )
 
         # Independent clone for the response-building loop below, which

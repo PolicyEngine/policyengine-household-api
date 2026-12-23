@@ -21,6 +21,10 @@ from policyengine_household_common.observability.segments import SegmentName
 from policyengine_household_common.deprecated_inputs import (
     drop_deprecated_inputs,
 )
+from policyengine_household_common.household_text import (
+    check_household_depth,
+)
+from policyengine_household_api.utils.number_inputs import read_number_inputs
 from policyengine_household_api.utils.variable_validation import (
     validate_household_variables,
 )
@@ -51,6 +55,8 @@ def _validate_household_payload(country_id: str, household_json: dict) -> None:
     if not isinstance(household_json, dict):
         raise ValueError("'household' must be a JSON object")
 
+    check_household_depth(household_json)
+
     # Strip the axes key before running Pydantic; axes are validated
     # separately because they aren't part of the HouseholdModel schema.
     household_for_schema = {
@@ -61,7 +67,12 @@ def _validate_household_payload(country_id: str, household_json: dict) -> None:
     try:
         schema_cls.model_validate(household_for_schema)
     except ValidationError as e:
-        raise ValueError(f"Invalid household payload: {e}")
+        # Say where each value is and what it should be, without repeating it.
+        problems = "; ".join(
+            f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+            for error in e.errors(include_url=False, include_input=False)
+        )
+        raise ValueError(f"Invalid household payload: {problems}") from None
 
 
 def _validate_axes(household_json: dict) -> None:
@@ -194,8 +205,10 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
         len(deprecation_warnings),
     )
 
-    # Validate inbound period data before reaching the compute layer.
+    # Validate inbound values and period data before reaching the compute layer.
     try:
+        with segment(SegmentName.PAYLOAD_VALIDATION):
+            read_number_inputs(household_json, country.tax_benefit_system)
         with segment(SegmentName.PERIOD_VALIDATION):
             validate_period_keys(household_json, country.tax_benefit_system)
             validate_period_budgets(
