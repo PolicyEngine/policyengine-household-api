@@ -77,14 +77,15 @@ worker `exited with code 1`.
 
 - The process stops taking new connections and Gunicorn starts its drain. Open
   requests get up to 95 seconds (`graceful_timeout` in `gunicorn_config.py`).
-  That is longer than the gateway waits for Modal, so no good answer from Modal
-  is lost. A fallback worker's answer that needs longer is cut off.
+  A Modal call already running then can finish, at the default 90-second limit.
+  A request still waiting for a thread, or a fallback worker's answer, is cut
+  off if it needs longer.
 - The process ends as soon as the drain is over, because `worker_exit` in
   `gunicorn_config.py` ends it. Without that, Python would wait for the stuck
   calls. A 110-second timer is the last resort.
 - The other process serves alone until Gunicorn has started the replacement.
   Each process decides for itself, so both can restart at the same time. New
-  requests then wait for the first replacement.
+  requests then wait for the first replacement: up to 95 seconds plus its start.
 - From the eighth hang, budget 90 + 300 + 95 = 485 seconds to give up, count
   the calls as stuck and drain. Add the time to the next failed request and
   the start of the new process. There is no upper limit if traffic pauses or

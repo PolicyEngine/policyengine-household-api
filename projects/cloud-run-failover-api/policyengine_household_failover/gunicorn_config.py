@@ -9,7 +9,8 @@ from __future__ import annotations
 from typing import Any
 
 # How long a stopping process may finish its open requests. The gateway gives
-# up on a Modal call after 90 seconds, so no good answer from Modal is cut off.
+# up on a Modal call after 90 seconds by default, so a call that is already
+# running when the drain starts can finish.
 graceful_timeout = 95
 
 

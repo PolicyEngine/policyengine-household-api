@@ -68,8 +68,10 @@ def modal_case(monkeypatch):
             modal_status_checker=lambda: {},
             circuit_registry=worker.circuits,
             modal_request_timeout_seconds=timeout,
-            modal_probe_timeout_seconds=0.05,
-            modal_canary_timeout_seconds=0.05,
+            # Short only where probes hang. A healthy probe that misses its
+            # limit on a busy machine would open the circuit.
+            modal_probe_timeout_seconds=0.05 if probes else 5,
+            modal_canary_timeout_seconds=0.05 if probes else 5,
             restart_process=lambda: worker.restarts.append(True),
             **seams,
         )
