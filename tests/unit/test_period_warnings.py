@@ -13,7 +13,7 @@ import json
 import pytest
 from policyengine_us import CountryTaxBenefitSystem
 
-from policyengine_household_api.country import (
+from policyengine_household_api.utils.period_inputs import (
     PartialMonthlyInputWarning,
     detect_period_warnings,
 )

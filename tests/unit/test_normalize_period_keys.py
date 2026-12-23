@@ -4,7 +4,7 @@ The normalizer makes the household API behave like the hosted v1 API
 (api.policyengine.org) when partners send a YEAR-period key on a
 MONTH-defined variable. See issue #1489.
 
-These tests drive the public-ish entry point ``_normalize_period_keys``
+These tests drive the public-ish entry point ``normalize_period_keys``
 with real variables from the policyengine-us system so the value-type
 branch (numeric vs. bool/str/enum) is exercised end-to-end.
 """
@@ -12,9 +12,9 @@ branch (numeric vs. bool/str/enum) is exercised end-to-end.
 import pytest
 from policyengine_us import CountryTaxBenefitSystem
 
-from policyengine_household_api.country import (
-    PolicyEngineCountry,
-    _normalize_period_keys,
+from policyengine_household_api.country import PolicyEngineCountry
+from policyengine_household_api.utils.period_inputs import (
+    normalize_period_keys,
     validate_period_budgets,
     validate_period_keys,
 )
@@ -27,7 +27,7 @@ def us_system():
 
 
 # ---------------------------------------------------------------------------
-# _normalize_period_keys: numeric MONTH-defined variables
+# normalize_period_keys: numeric MONTH-defined variables
 # ---------------------------------------------------------------------------
 
 
@@ -41,7 +41,7 @@ class TestNumericMonthDefinedVariable:
             }
         }
 
-        normalized = _normalize_period_keys(household, us_system)
+        normalized = normalize_period_keys(household, us_system)
 
         snap_map = normalized["spm_units"]["spm_unit_1"]["snap_earned_income"]
         assert "2026" not in snap_map
@@ -62,7 +62,7 @@ class TestNumericMonthDefinedVariable:
             }
         }
 
-        normalized = _normalize_period_keys(household, us_system)
+        normalized = normalize_period_keys(household, us_system)
 
         snap_map = normalized["spm_units"]["spm_unit_1"]["snap_earned_income"]
         assert snap_map["2026-06"] == 600
@@ -87,7 +87,7 @@ class TestNumericMonthDefinedVariable:
             }
         }
 
-        normalized = _normalize_period_keys(household, us_system)
+        normalized = normalize_period_keys(household, us_system)
 
         snap_map = normalized["spm_units"]["spm_unit_1"]["snap_earned_income"]
         assert snap_map["2026-01"] == 300
@@ -104,7 +104,7 @@ class TestNumericMonthDefinedVariable:
             "spm_units": {"spm_unit_1": {"snap_earned_income": explicit}}
         }
 
-        normalized = _normalize_period_keys(household, us_system)
+        normalized = normalize_period_keys(household, us_system)
 
         snap_map = normalized["spm_units"]["spm_unit_1"]["snap_earned_income"]
         assert "2026" not in snap_map
@@ -115,7 +115,7 @@ class TestNumericMonthDefinedVariable:
         # Output requests must keep the YEAR key so the engine sums the months.
         household = {"spm_units": {"spm_unit_1": {"snap": {"2026": None}}}}
 
-        normalized = _normalize_period_keys(household, us_system)
+        normalized = normalize_period_keys(household, us_system)
 
         assert normalized["spm_units"]["spm_unit_1"]["snap"] == {"2026": None}
 
@@ -126,7 +126,7 @@ class TestNumericMonthDefinedVariable:
             }
         }
 
-        normalized = _normalize_period_keys(household, us_system)
+        normalized = normalize_period_keys(household, us_system)
 
         assert normalized["spm_units"]["spm_unit_1"]["snap_earned_income"] == {
             "2026-01": 3000
@@ -134,7 +134,7 @@ class TestNumericMonthDefinedVariable:
 
 
 # ---------------------------------------------------------------------------
-# _normalize_period_keys: bool / enum / string MONTH-defined variables
+# normalize_period_keys: bool / enum / string MONTH-defined variables
 # ---------------------------------------------------------------------------
 
 
@@ -147,7 +147,7 @@ class TestNonNumericMonthDefinedVariable:
             "people": {"person_1": {"is_incarcerated": {"2026": True}}}
         }
 
-        normalized = _normalize_period_keys(household, us_system)
+        normalized = normalize_period_keys(household, us_system)
 
         flag_map = normalized["people"]["person_1"]["is_incarcerated"]
         for month in range(1, 13):
@@ -158,7 +158,7 @@ class TestNonNumericMonthDefinedVariable:
             "people": {"person_1": {"is_incarcerated": {"2026": False}}}
         }
 
-        normalized = _normalize_period_keys(household, us_system)
+        normalized = normalize_period_keys(household, us_system)
 
         flag_map = normalized["people"]["person_1"]["is_incarcerated"]
         for month in range(1, 13):
@@ -172,7 +172,7 @@ class TestNonNumericMonthDefinedVariable:
             }
         }
 
-        normalized = _normalize_period_keys(household, us_system)
+        normalized = normalize_period_keys(household, us_system)
 
         utility_map = normalized["spm_units"]["spm_unit_1"][
             "snap_utility_allowance_type"
@@ -197,7 +197,7 @@ class TestNonNumericMonthDefinedVariable:
             }
         }
 
-        normalized = _normalize_period_keys(household, us_system)
+        normalized = normalize_period_keys(household, us_system)
 
         utility_map = normalized["spm_units"]["spm_unit_1"][
             "snap_utility_allowance_type"
@@ -222,7 +222,7 @@ class TestNonNumericMonthDefinedVariable:
             }
         }
 
-        normalized = _normalize_period_keys(household, us_system)
+        normalized = normalize_period_keys(household, us_system)
 
         utility_map = normalized["spm_units"]["spm_unit_1"][
             "snap_utility_allowance_type"
@@ -233,7 +233,7 @@ class TestNonNumericMonthDefinedVariable:
 
 
 # ---------------------------------------------------------------------------
-# _normalize_period_keys: edges
+# normalize_period_keys: edges
 # ---------------------------------------------------------------------------
 
 
@@ -244,7 +244,7 @@ class TestNormalizerEdges:
             "people": {"person_1": {"employment_income": {"2026": 31932}}}
         }
 
-        normalized = _normalize_period_keys(household, us_system)
+        normalized = normalize_period_keys(household, us_system)
 
         assert normalized["people"]["person_1"]["employment_income"] == {
             "2026": 31932
@@ -256,7 +256,7 @@ class TestNormalizerEdges:
             "households": {"household_1": {"state_name": {"2026": "WA"}}}
         }
 
-        normalized = _normalize_period_keys(household, us_system)
+        normalized = normalize_period_keys(household, us_system)
 
         assert normalized["households"]["household_1"]["state_name"] == {
             "2026": "WA"
@@ -268,7 +268,7 @@ class TestNormalizerEdges:
             "spm_units": {"spm_unit_1": {"not_a_real_variable": {"2026": 999}}}
         }
 
-        normalized = _normalize_period_keys(household, us_system)
+        normalized = normalize_period_keys(household, us_system)
 
         assert normalized["spm_units"]["spm_unit_1"][
             "not_a_real_variable"
@@ -284,7 +284,7 @@ class TestNormalizerEdges:
             },
         }
 
-        normalized = _normalize_period_keys(household, us_system)
+        normalized = normalize_period_keys(household, us_system)
 
         # The list survives untouched.
         assert normalized["axes"] == [
@@ -310,7 +310,7 @@ class TestNormalizerEdges:
             }
         }
 
-        normalized = _normalize_period_keys(household, us_system)
+        normalized = normalize_period_keys(household, us_system)
 
         assert normalized["spm_units"]["spm_unit_1"]["snap_earned_income"] == {
             "not-a-period": 100
@@ -323,7 +323,7 @@ class TestNormalizerEdges:
             "spm_units": {"spm_unit_1": {"snap_earned_income": {"2026": 1200}}}
         }
 
-        normalized = _normalize_period_keys(household, us_system)
+        normalized = normalize_period_keys(household, us_system)
 
         assert household["spm_units"]["spm_unit_1"]["snap_earned_income"] == {
             "2026": 1200

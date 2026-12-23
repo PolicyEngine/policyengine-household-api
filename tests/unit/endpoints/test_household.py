@@ -3,7 +3,7 @@ import json
 import pytest
 from policyengine_household_api.constants import COUNTRY_PACKAGE_VERSIONS
 from policyengine_household_api.country import validate_policy_periods
-from policyengine_household_api.endpoints.household import _validate_axes
+from policyengine_household_api.utils.scan_axes import validate_axes
 from policyengine_household_common.routing_metadata import (
     REQUESTED_VERSION_ENVIRON_KEY,
     RESOLVED_CHANNEL_ENVIRON_KEY,
@@ -539,7 +539,7 @@ class TestAxesValidation:
     )
     def test__given_invalid_axes__raises_value_error(self, household, message):
         with pytest.raises(ValueError) as error:
-            _validate_axes(household)
+            validate_axes(household)
 
         assert message in str(error.value)
 
@@ -561,7 +561,7 @@ class TestAxesValidation:
         ],
     )
     def test__given_valid_axes__does_not_raise(self, household):
-        _validate_axes(household)
+        validate_axes(household)
 
 
 class TestPolicyPeriodValidation:
