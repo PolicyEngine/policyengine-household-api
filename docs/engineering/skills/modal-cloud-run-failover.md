@@ -34,7 +34,23 @@ Use this circuit policy unless a PR explicitly changes it:
 - Treat a channel as a fallback candidate after elevated local Modal failure
   evidence crosses the configured sliding-window threshold. Defaults are 10
   Modal failures, a 50% failure rate, and a 60-second window.
-- Open the channel circuit only when the independent Modal canary also fails.
+- At that first threshold, open the channel circuit immediately when the
+  independent Modal canary also fails.
+- If the canary disagrees (passes or its probe executor is saturated) while
+  request-only Modal failures continue accumulating past the higher
+  unconfirmed threshold (default 15 request failures at >=50% rate in a
+  300-second window, or >=3 consecutive request failures spanning >=180s with
+  zero request successes), or if the Modal request executor stays
+  continuously saturated past the readiness saturation threshold (default
+  30s), open the channel circuit so a partial control-plane black-hole still
+  fails over to Cloud Run instead of returning `503` with
+  `primary_state=healthy` indefinitely (#1633).
+- Keep Modal dispatch calls strictly deadline-bounded inside the Modal SDK
+  via canonical `remote.aio()` under `asyncio.timeout()` plus a hard
+  synchronous wait deadline with bounded cancellation grace, so a hung or
+  cancellation-resistant Modal call always frees its executor thread and
+  semaphore permit while keeping strong per-task tracking of any stuck SDK
+  cancellation cleanup.
 - Deploy the Modal canary with the Modal release pathway. It must stay tiny:
   no household API imports, country packages, Cloud SQL, GCS, Auth0,
   analytics, or secrets.
@@ -199,10 +215,11 @@ When changing this system, include focused tests for:
 
 - failover manifest validation and exact-version resolution
 - Modal circuit candidate transitions after the sliding-window threshold
-- Modal canary failure being required before fallback opens
-- Modal canary success preventing fallback even after the threshold is crossed
-- open-circuit recovery requiring repeated canary and Modal worker health
-  successes
+- Modal canary failure opening the circuit immediately at the Tier 1 threshold
+- Modal canary success holding the circuit closed at Tier 1 until Tier 2
+  sustained request-only failure or sustained saturation thresholds are crossed
+- open-circuit recovery requiring both request-executor availability and
+  repeated canary and Modal worker health successes
 - app-level 4xx/5xx responses not opening the Modal circuit
 - Modal platform failures routing to Cloud Run fallback
 - `503` fallback exhaustion responses including `Retry-After`
@@ -220,10 +237,23 @@ before either integration-test lane, and the failover deploy consumes the
 deployed writer URL via `HOUSEHOLD_ANALYTICS_WRITER_URL`. Analytics database
 migrations run first in the dedicated `migrate-analytics-db` jobs.
 
-## Startup probes
+## Startup and liveness probes
 
 Every Cloud Run service (gateway, workers, analytics writer) deploys with an
 HTTP startup probe against `/liveness_check`, applied by
 `cloud_run_apply_startup_probe.py` via a describe/patch/replace round trip.
 A revision whose app cannot serve HTTP fails its own deploy job; do not
 remove the probes in favor of the default TCP port check.
+
+The Cloud Run gateway additionally deploys with an HTTP `livenessProbe` on
+`/liveness_check` (30s period, 5s timeout, failure threshold 3), reserves HTTP
+threads above Cloud Run concurrency (`WEB_CONCURRENCY=1`, `WEB_THREADS=40`
+for concurrency `32`) so health probes stay responsive under full client load,
+and exposes sustained local wedge state on both `/readiness_check` (default
+30s continuous Modal executor saturation or individual abandoned async task
+age) and `/liveness_check` (default 120s, clamped strictly above the resolved
+request timeout plus cancellation grace). Both probes stay `200 OK` during
+transient bursts, normal cold starts, and healthy Cloud Run failover while
+Modal is down (provided no local executor remains saturated or individual
+abandoned task stays stuck past the threshold), and aggregate wedge state
+across sibling workers if `WEB_CONCURRENCY > 1` is configured.

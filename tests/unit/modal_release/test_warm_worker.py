@@ -2,6 +2,7 @@ import itertools
 
 import pytest
 
+from policyengine_household_common import worker_dispatch
 from policyengine_household_modal import warm_worker
 from tests.fixtures.modal_fakes import (
     FakeModalNotFoundError,
@@ -26,6 +27,23 @@ def test_warm_worker_returns_once_new_version_serves(monkeypatch):
         expected_environment_name="staging",
     )
     install_fake_modal(monkeypatch, worker)
+    recorded_timeouts = []
+    real_call_modal_function = worker_dispatch.call_modal_function
+
+    def spy_call_modal_function(function, *args, timeout_seconds=None, **kw):
+        recorded_timeouts.append(timeout_seconds)
+        return real_call_modal_function(
+            function,
+            *args,
+            timeout_seconds=timeout_seconds,
+            **kw,
+        )
+
+    monkeypatch.setattr(
+        worker_dispatch,
+        "call_modal_function",
+        spy_call_modal_function,
+    )
 
     warm_worker.warm_worker_app(
         "household-api-test-worker",
@@ -36,9 +54,10 @@ def test_warm_worker_returns_once_new_version_serves(monkeypatch):
     )
 
     assert worker.calls == 2
+    assert worker.async_calls == 2
     # Each dispatch waits at most the remaining warm budget instead of
     # hanging indefinitely on a wedged container.
-    assert worker.get_timeouts == [50, 30]
+    assert recorded_timeouts == [50, 30]
 
 
 def test_warm_worker_fails_after_deadline(monkeypatch):

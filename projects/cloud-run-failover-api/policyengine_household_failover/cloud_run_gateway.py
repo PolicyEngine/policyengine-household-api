@@ -6,7 +6,9 @@ from dataclasses import dataclass
 import http.client
 import json
 import logging
+import math
 import os
+from pathlib import Path
 import threading
 import time
 from typing import Any, Callable
@@ -77,13 +79,19 @@ from policyengine_household_common.gateway import (
 from policyengine_household_common.version_routing import VersionRoutingError
 from policyengine_household_common.worker_dispatch import (
     GATEWAY_RATE_LIMITED_PAYLOAD_KEY,
+    call_modal_function,
     call_modal_worker_dispatch,
+    default_cancellation_grace_seconds,
+    modal_async_abandoned_duration,
+    modal_async_abandoned_elapsed,
+    register_modal_abandonment_listener,
 )
 
 
 LOGGER = logging.getLogger(__name__)
 MODAL_STATUS_URL = "https://status.modal.com/index.json"
 FORCE_BACKEND_ENV = "HOUSEHOLD_FAILOVER_FORCE_BACKEND"
+HEALTH_STATE_DIR_ENV = "HOUSEHOLD_FAILOVER_HEALTH_STATE_DIR"
 MODAL_ENVIRONMENT_ENV = "MODAL_ENVIRONMENT"
 MODAL_CANARY_APP_NAME_ENV = "HOUSEHOLD_MODAL_CANARY_APP_NAME"
 MODAL_CANARY_FUNCTION_NAME_ENV = (
@@ -93,6 +101,14 @@ RETRY_AFTER_SECONDS = 10
 MODAL_CANARY_APP_NAME = "policyengine-household-api-canary"
 MODAL_CANARY_FUNCTION_NAME = "ping"
 MODAL_FAILURE_MIN_COUNT = 10
+# Tier 2 (unconfirmed request-path override when the canary passes or the
+# probe executor is saturated): calibrated against the 90s request timeout so
+# sustained timeout waves or low-traffic overnight black-holes trip the
+# circuit without false-tripping on brief 10-request bursts.
+MODAL_UNCONFIRMED_FAILURE_MIN_COUNT = 15
+MODAL_UNCONFIRMED_FAILURE_WINDOW_SECONDS = 300.0
+MODAL_SUSTAINED_FAILURE_SECONDS = 180.0
+MODAL_SUSTAINED_FAILURE_MIN_COUNT = 3
 MODAL_FAILURE_RATE = 0.5
 MODAL_FAILURE_WINDOW_SECONDS = 60.0
 MODAL_PROBE_INTERVAL_SECONDS = 15
@@ -106,6 +122,13 @@ MANIFEST_CACHE_SECONDS = 30
 MODAL_REQUEST_TIMEOUT_SECONDS = 90.0
 MODAL_PROBE_TIMEOUT_SECONDS = 5.0
 MODAL_CANARY_TIMEOUT_SECONDS = 5.0
+# Continuous executor saturation (or stuck abandoned async tasks) longer than
+# READINESS_SATURATION_SECONDS fails /readiness_check and trips the circuit so
+# traffic stops hitting a wedged worker without false-tripping on brief bursts.
+# LIVENESS_SATURATION_SECONDS stays strictly above the request timeout so even
+# a full wave of legitimate cold-start calculations cannot cause a crash loop.
+READINESS_SATURATION_SECONDS = 30.0
+LIVENESS_SATURATION_SECONDS = 120.0
 CLOUD_RUN_WORKER_TIMEOUT_SECONDS = 180.0
 # A fallback worker reply carries the household body base64-encoded in JSON,
 # about a third larger than the body, and decoding it needs about twice the
@@ -157,6 +180,7 @@ class FallbackBackendUnavailable(RuntimeError):
 @dataclass
 class ChannelCircuit:
     attempts: list[tuple[float, bool]] | None = None
+    request_attempts: list[tuple[float, bool]] | None = None
     is_open: bool = False
     opened_at: float = 0.0
     last_probe_at: float = 0.0
@@ -166,15 +190,306 @@ class ChannelCircuit:
     def __post_init__(self) -> None:
         if self.attempts is None:
             self.attempts = []
+        if self.request_attempts is None:
+            self.request_attempts = []
 
 
 @dataclass(frozen=True)
 class ModalCircuitPolicy:
     failure_min_count: int = MODAL_FAILURE_MIN_COUNT
+    unconfirmed_failure_min_count: int = MODAL_UNCONFIRMED_FAILURE_MIN_COUNT
+    unconfirmed_failure_window_seconds: float = (
+        MODAL_UNCONFIRMED_FAILURE_WINDOW_SECONDS
+    )
+    sustained_failure_seconds: float = MODAL_SUSTAINED_FAILURE_SECONDS
+    sustained_failure_min_count: int = MODAL_SUSTAINED_FAILURE_MIN_COUNT
     failure_rate: float = MODAL_FAILURE_RATE
     failure_window_seconds: float = MODAL_FAILURE_WINDOW_SECONDS
     min_open_seconds: float = MODAL_MIN_OPEN_SECONDS
     recovery_successes: int = MODAL_RECOVERY_SUCCESSES
+
+
+class _ExecutorMonitor:
+    """Tracks continuous saturation on a bounded Modal executor pool.
+
+    Permit acquisition, release, and saturation timestamps are serialized
+    under one lock so a delayed rejection can never mark an idle executor
+    permanently saturated.
+    """
+
+    def __init__(
+        self,
+        *,
+        capacity: int,
+        time_source: Callable[[], float] | None = None,
+        on_transition: Callable[[], None] | None = None,
+    ) -> None:
+        self.capacity = max(capacity, 1)
+        self._time = time_source or time.monotonic
+        self._on_transition = on_transition
+        self._lock = threading.Lock()
+        self._in_flight = 0
+        self._semaphore_saturated_since: float | None = None
+        self._injected_saturated_since: float | None = None
+
+    def try_acquire(self, semaphore: threading.BoundedSemaphore) -> bool:
+        notify = False
+        with self._lock:
+            was_saturated = self._is_marked_saturated_locked()
+            if not semaphore.acquire(blocking=False):
+                if self._semaphore_saturated_since is None:
+                    self._semaphore_saturated_since = self._time()
+                notify = not was_saturated
+                acquired = False
+            else:
+                self._in_flight += 1
+                self._semaphore_saturated_since = None
+                notify = self._is_marked_saturated_locked() != was_saturated
+                acquired = True
+        if notify and self._on_transition is not None:
+            self._on_transition()
+        return acquired
+
+    def release(
+        self,
+        semaphore: threading.BoundedSemaphore,
+        *,
+        saturated: bool = False,
+    ) -> None:
+        notify = False
+        with self._lock:
+            was_saturated = self._is_marked_saturated_locked()
+            semaphore.release()
+            self._in_flight = max(0, self._in_flight - 1)
+            if saturated:
+                if self._injected_saturated_since is None:
+                    self._injected_saturated_since = self._time()
+            else:
+                self._injected_saturated_since = None
+                if self._in_flight < self.capacity:
+                    if semaphore.acquire(blocking=False):
+                        semaphore.release()
+                        self._semaphore_saturated_since = None
+            notify = self._is_marked_saturated_locked() != was_saturated
+        if notify and self._on_transition is not None:
+            self._on_transition()
+
+    def record_injected_saturation(self) -> None:
+        notify = False
+        with self._lock:
+            was_saturated = self._is_marked_saturated_locked()
+            if self._injected_saturated_since is None:
+                self._injected_saturated_since = self._time()
+            notify = not was_saturated
+        if notify and self._on_transition is not None:
+            self._on_transition()
+
+    def _reconcile_semaphore_locked(
+        self,
+        semaphore: threading.BoundedSemaphore | None,
+    ) -> None:
+        if (
+            semaphore is None
+            or self._semaphore_saturated_since is None
+            or self._in_flight >= self.capacity
+        ):
+            return
+        if semaphore.acquire(blocking=False):
+            semaphore.release()
+            self._semaphore_saturated_since = None
+
+    def _is_marked_saturated_locked(self) -> bool:
+        return (
+            self._semaphore_saturated_since is not None
+            or self._injected_saturated_since is not None
+        )
+
+    def _earliest_saturated_since_locked(self) -> float | None:
+        candidates = [
+            ts
+            for ts in (
+                self._semaphore_saturated_since,
+                self._injected_saturated_since,
+            )
+            if ts is not None
+        ]
+        return min(candidates) if candidates else None
+
+    def is_saturated(
+        self,
+        semaphore: threading.BoundedSemaphore | None = None,
+    ) -> bool:
+        with self._lock:
+            self._reconcile_semaphore_locked(semaphore)
+            if (
+                semaphore is not None
+                and self._semaphore_saturated_since is None
+            ):
+                if semaphore.acquire(blocking=False):
+                    semaphore.release()
+                else:
+                    return True
+            return self._is_marked_saturated_locked()
+
+    def saturation_elapsed(
+        self,
+        semaphore: threading.BoundedSemaphore | None = None,
+    ) -> float | None:
+        """Return seconds since continuous saturation began, or None if healthy."""
+        with self._lock:
+            self._reconcile_semaphore_locked(semaphore)
+            since = self._earliest_saturated_since_locked()
+            if since is None:
+                return None
+            return max(0.0, self._time() - since)
+
+    def saturation_duration(
+        self,
+        semaphore: threading.BoundedSemaphore | None = None,
+    ) -> float:
+        elapsed = self.saturation_elapsed(semaphore)
+        return 0.0 if elapsed is None else elapsed
+
+    def in_flight(self) -> int:
+        with self._lock:
+            return self._in_flight
+
+
+class _PeerHealthStore:
+    """Shares per-worker wedge timestamps across Gunicorn sibling processes.
+
+    Active only when a health state directory is configured (for example by
+    ``gateway_start.sh``). Each live worker atomically publishes the wall-clock
+    timestamps at which its local wedge conditions started, so every worker in
+    a multi-worker container reports consistent readiness and liveness status
+    even if only one sibling is wedged.
+    """
+
+    def __init__(
+        self,
+        directory: Path | str,
+        *,
+        pid: int | None = None,
+        wall_clock: Callable[[], float] | None = None,
+        is_pid_alive: Callable[[int], bool] | None = None,
+    ) -> None:
+        self._dir = Path(directory)
+        self._pid = pid
+        self._wall_clock = wall_clock or time.time
+        self._is_pid_alive = is_pid_alive or _pid_is_alive
+        self._lock = threading.Lock()
+
+    def _current_pid(self) -> int:
+        return os.getpid() if self._pid is None else self._pid
+
+    def publish(
+        self,
+        *,
+        sample: Callable[[], tuple[float | None, float | None, float | None]],
+    ) -> tuple[float | None, float | None, float | None]:
+        pid = self._current_pid()
+        target = self._dir / f"worker-{pid}.json"
+        temp = self._dir / f".worker-{pid}.{threading.get_ident()}.tmp"
+        with self._lock:
+            # Sample local wedge gauges inside the lock so out-of-order
+            # callbacks across threads cannot overwrite a newer clear state
+            # with a stale start timestamp.
+            (
+                request_saturated_for,
+                probe_saturated_for,
+                abandoned_for,
+            ) = sample()
+            now = self._wall_clock()
+            payload = {
+                "pid": pid,
+                "request_saturated_since": (
+                    now - request_saturated_for
+                    if request_saturated_for is not None
+                    else None
+                ),
+                "probe_saturated_since": (
+                    now - probe_saturated_for
+                    if probe_saturated_for is not None
+                    else None
+                ),
+                "abandoned_since": (
+                    now - abandoned_for if abandoned_for is not None else None
+                ),
+                "updated_at": now,
+            }
+            try:
+                self._dir.mkdir(parents=True, exist_ok=True)
+                temp.write_text(json.dumps(payload), encoding="utf-8")
+                os.replace(temp, target)
+            except OSError:
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                LOGGER.debug("Failed to publish peer gateway health state")
+            return (
+                request_saturated_for,
+                probe_saturated_for,
+                abandoned_for,
+            )
+
+    def peer_wedge_reason(self, threshold_seconds: float) -> str | None:
+        my_pid = self._current_pid()
+        now = self._wall_clock()
+        try:
+            entries = list(self._dir.glob("worker-*.json"))
+        except OSError:
+            return None
+        for entry in entries:
+            try:
+                data = json.loads(entry.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            peer_pid = data.get("pid")
+            if not isinstance(peer_pid, int) or peer_pid == my_pid:
+                continue
+            if not self._is_pid_alive(peer_pid):
+                try:
+                    entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            for key, label in (
+                (
+                    "request_saturated_since",
+                    f"Sibling gateway worker {peer_pid} request executor has been saturated",
+                ),
+                (
+                    "probe_saturated_since",
+                    f"Sibling gateway worker {peer_pid} probe executor has been saturated",
+                ),
+                (
+                    "abandoned_since",
+                    f"Sibling gateway worker {peer_pid} has abandoned Modal tasks stuck",
+                ),
+            ):
+                since = data.get(key)
+                if isinstance(since, (int, float)) and math.isfinite(since):
+                    duration = max(0.0, now - float(since))
+                    if duration >= threshold_seconds:
+                        return f"{label} for {duration:.1f}s"
+        return None
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 class CircuitRegistry:
@@ -189,6 +504,9 @@ class CircuitRegistry:
             "frontier": ChannelCircuit(),
         }
         self._lock = threading.Lock()
+
+    def now(self) -> float:
+        return self._time()
 
     def state(self, channel: str) -> ChannelCircuit:
         with self._lock:
@@ -211,19 +529,77 @@ class CircuitRegistry:
         with self._lock:
             self._circuits[channel].last_probe_at = self._time()
 
+    def _request_retention_window(self, policy: ModalCircuitPolicy) -> float:
+        # Retain headroom past sustained_failure_seconds so the oldest failure
+        # in a sustained cadence is not trimmed before the trailing span reaches
+        # sustained_failure_seconds (even when sustained_failure_seconds >=
+        # unconfirmed_failure_window_seconds or now advances past t_last on a
+        # real monotonic clock).
+        return max(
+            policy.unconfirmed_failure_window_seconds,
+            policy.sustained_failure_seconds * 2.0,
+        )
+
     def record_success(
         self,
         channel: str,
         policy: ModalCircuitPolicy,
+        *,
+        source: str = "request",
     ) -> None:
         with self._lock:
             circuit = self._circuits[channel]
             now = self._time()
             circuit.attempts.append((now, True))
-            self._trim_attempts(circuit, now, policy.failure_window_seconds)
+            self._trim_attempt_list(
+                circuit.attempts, now, policy.failure_window_seconds
+            )
+            if source == "request":
+                circuit.request_attempts.append((now, True))
+                self._trim_attempt_list(
+                    circuit.request_attempts,
+                    now,
+                    self._request_retention_window(policy),
+                )
             circuit.recovery_successes = 0
 
     def record_failure(
+        self,
+        channel: str,
+        policy: ModalCircuitPolicy,
+        *,
+        source: str = "request",
+    ) -> bool:
+        with self._lock:
+            circuit = self._circuits[channel]
+            now = self._time()
+            circuit.attempts.append((now, False))
+            circuit.recovery_successes = 0
+            self._trim_attempt_list(
+                circuit.attempts, now, policy.failure_window_seconds
+            )
+            if source == "request":
+                circuit.request_attempts.append((now, False))
+                self._trim_attempt_list(
+                    circuit.request_attempts,
+                    now,
+                    self._request_retention_window(policy),
+                )
+            if circuit.is_open:
+                return False
+            return self._threshold_reached(circuit.attempts, policy)
+
+    def open(self, channel: str) -> bool:
+        with self._lock:
+            circuit = self._circuits[channel]
+            was_open = circuit.is_open
+            circuit.is_open = True
+            if not was_open:
+                circuit.opened_at = self._time()
+                circuit.recovery_successes = 0
+            return not was_open
+
+    def unconfirmed_threshold_reached(
         self,
         channel: str,
         policy: ModalCircuitPolicy,
@@ -231,19 +607,45 @@ class CircuitRegistry:
         with self._lock:
             circuit = self._circuits[channel]
             now = self._time()
-            circuit.attempts.append((now, False))
-            circuit.recovery_successes = 0
-            self._trim_attempts(circuit, now, policy.failure_window_seconds)
+            self._trim_attempt_list(
+                circuit.request_attempts,
+                now,
+                self._request_retention_window(policy),
+            )
             if circuit.is_open:
                 return False
-            return self._threshold_reached(circuit, policy)
-
-    def open(self, channel: str) -> None:
-        with self._lock:
-            circuit = self._circuits[channel]
-            circuit.is_open = True
-            circuit.opened_at = self._time()
-            circuit.recovery_successes = 0
+            req_attempts = circuit.request_attempts or []
+            window_cutoff = now - policy.unconfirmed_failure_window_seconds
+            window_attempts = [
+                attempt
+                for attempt in req_attempts
+                if attempt[0] >= window_cutoff
+            ]
+            if self._threshold_reached(
+                window_attempts,
+                policy,
+                min_failures=max(
+                    policy.unconfirmed_failure_min_count,
+                    policy.failure_min_count,
+                ),
+            ):
+                return True
+            # Low-traffic sustained black-hole: examine the trailing
+            # consecutive-failure suffix after the last request success so a
+            # pre-outage success does not delay failover while ancient blips
+            # separated by hours still expire out of the retention window.
+            trailing_failures: list[float] = []
+            for ts, succeeded in reversed(req_attempts):
+                if succeeded:
+                    break
+                trailing_failures.append(ts)
+            if (
+                len(trailing_failures) >= policy.sustained_failure_min_count
+                and trailing_failures[0] - trailing_failures[-1]
+                >= policy.sustained_failure_seconds
+            ):
+                return True
+            return False
 
     def ready_for_recovery_probe(
         self,
@@ -267,11 +669,13 @@ class CircuitRegistry:
             circuit.recovery_successes += 1
             if circuit.recovery_successes < policy.recovery_successes:
                 return False
+            now = self._time()
             circuit.is_open = False
             circuit.opened_at = 0.0
             circuit.recovery_successes = 0
             circuit.attempts.clear()
-            circuit.attempts.append((self._time(), True))
+            circuit.attempts.append((now, True))
+            circuit.request_attempts.clear()
             return True
 
     def record_recovery_failure(self, channel: str) -> None:
@@ -292,27 +696,30 @@ class CircuitRegistry:
 
     def _threshold_reached(
         self,
-        circuit: ChannelCircuit,
+        attempts: list[tuple[float, bool]] | None,
         policy: ModalCircuitPolicy,
+        *,
+        min_failures: int | None = None,
     ) -> bool:
-        attempts = circuit.attempts or []
-        failures = sum(1 for _, succeeded in attempts if not succeeded)
-        if failures < policy.failure_min_count:
+        entries = attempts or []
+        failures = sum(1 for _, succeeded in entries if not succeeded)
+        required_failures = (
+            policy.failure_min_count if min_failures is None else min_failures
+        )
+        if failures < required_failures:
             return False
-        return failures / len(attempts) >= policy.failure_rate
+        return failures / len(entries) >= policy.failure_rate
 
-    def _trim_attempts(
+    def _trim_attempt_list(
         self,
-        circuit: ChannelCircuit,
+        attempts: list[tuple[float, bool]] | None,
         now: float,
         window_seconds: float,
     ) -> None:
+        if attempts is None:
+            return
         cutoff = now - window_seconds
-        circuit.attempts[:] = [
-            attempt
-            for attempt in circuit.attempts or []
-            if attempt[0] >= cutoff
-        ]
+        attempts[:] = [attempt for attempt in attempts if attempt[0] >= cutoff]
 
 
 class GcsFailoverManifestLoader:
@@ -395,6 +802,9 @@ def create_gateway_app(
     modal_request_timeout_seconds: float | None = None,
     modal_probe_timeout_seconds: float | None = None,
     modal_canary_timeout_seconds: float | None = None,
+    readiness_saturation_seconds: float | None = None,
+    liveness_saturation_seconds: float | None = None,
+    peer_health_store: _PeerHealthStore | None = None,
     client_id_attributor: Callable[[str | None], str | None] | None = None,
     rate_limit_config: GatewayRateLimitConfig | None = None,
 ) -> Flask:
@@ -404,9 +814,6 @@ def create_gateway_app(
     # ``request.get_data()`` on a small gateway container.
     app.config["MAX_CONTENT_LENGTH"] = max_content_length_bytes()
     load_manifest = manifest_loader or GcsFailoverManifestLoader()
-    call_modal = modal_request or call_modal_worker
-    probe_modal = modal_health_probe or probe_modal_worker
-    probe_canary = modal_canary_probe or probe_modal_canary
     call_fallback = fallback_request or call_cloud_run_worker
     check_modal_status = modal_status_checker or fetch_modal_status
     warm_fallback = fallback_warmup or warm_cloud_run_worker
@@ -417,7 +824,10 @@ def create_gateway_app(
     policy = circuit_policy or modal_circuit_policy_from_env()
     rate_limits = rate_limit_config or gateway_rate_limit_config_from_env()
     request_timeout = (
-        max(modal_request_timeout_seconds, 0.001)
+        _positive_finite_float(
+            modal_request_timeout_seconds,
+            "modal_request_timeout_seconds",
+        )
         if modal_request_timeout_seconds is not None
         else _modal_operation_timeout_seconds(
             "HOUSEHOLD_FAILOVER_MODAL_REQUEST_TIMEOUT_SECONDS",
@@ -426,7 +836,10 @@ def create_gateway_app(
         )
     )
     canary_timeout = (
-        max(modal_canary_timeout_seconds, 0.001)
+        _positive_finite_float(
+            modal_canary_timeout_seconds,
+            "modal_canary_timeout_seconds",
+        )
         if modal_canary_timeout_seconds is not None
         else _operation_timeout_seconds(
             "HOUSEHOLD_FAILOVER_MODAL_CANARY_TIMEOUT_SECONDS",
@@ -434,7 +847,10 @@ def create_gateway_app(
         )
     )
     probe_timeout = (
-        max(modal_probe_timeout_seconds, 0.001)
+        _positive_finite_float(
+            modal_probe_timeout_seconds,
+            "modal_probe_timeout_seconds",
+        )
         if modal_probe_timeout_seconds is not None
         else _modal_operation_timeout_seconds(
             "HOUSEHOLD_FAILOVER_MODAL_PROBE_TIMEOUT_SECONDS",
@@ -442,6 +858,145 @@ def create_gateway_app(
             legacy_timeout_seconds=modal_timeout_seconds,
         )
     )
+    readiness_saturation_timeout = (
+        _positive_finite_float(
+            readiness_saturation_seconds,
+            "readiness_saturation_seconds",
+        )
+        if readiness_saturation_seconds is not None
+        else _operation_timeout_seconds(
+            "HOUSEHOLD_FAILOVER_READINESS_SATURATION_SECONDS",
+            READINESS_SATURATION_SECONDS,
+        )
+    )
+    configured_liveness_saturation = (
+        _positive_finite_float(
+            liveness_saturation_seconds,
+            "liveness_saturation_seconds",
+        )
+        if liveness_saturation_seconds is not None
+        else _operation_timeout_seconds(
+            "HOUSEHOLD_FAILOVER_LIVENESS_SATURATION_SECONDS",
+            max(LIVENESS_SATURATION_SECONDS, request_timeout + 30.0),
+        )
+    )
+    # Keep the liveness wedge threshold strictly above both readiness and the
+    # resolved request timeout + cancellation grace so legitimate slow
+    # calculations cannot trigger a container restart loop even under custom
+    # env overrides.
+    min_safe_liveness = max(
+        readiness_saturation_timeout,
+        request_timeout + default_cancellation_grace_seconds(request_timeout),
+    )
+    liveness_saturation_timeout = max(
+        configured_liveness_saturation,
+        min_safe_liveness,
+    )
+
+    # The resolved deadlines must reach the Modal SDK calls themselves, not
+    # just the executor-side result wait: a dispatch without its own deadline
+    # blocks an executor thread forever when the control-plane connection
+    # black-holes, and each hung call permanently leaks one of the
+    # MODAL_EXECUTOR_MAX_WORKERS slots until the pool saturates (#1633).
+    def _call_modal_with_deadline(
+        app_name: str, payload: WorkerRequest
+    ) -> Response:
+        return call_modal_worker(
+            app_name,
+            payload,
+            timeout_seconds=request_timeout,
+        )
+
+    def _probe_modal_with_deadline(app_name: str) -> None:
+        probe_modal_worker(app_name, timeout_seconds=probe_timeout)
+
+    def _probe_canary_with_deadline() -> None:
+        probe_modal_canary(timeout_seconds=canary_timeout)
+
+    call_modal = modal_request or _call_modal_with_deadline
+    probe_modal = modal_health_probe or _probe_modal_with_deadline
+    probe_canary = modal_canary_probe or _probe_canary_with_deadline
+
+    health_state_dir = os.getenv(HEALTH_STATE_DIR_ENV, "").strip()
+    peer_health = peer_health_store or (
+        _PeerHealthStore(health_state_dir) if health_state_dir else None
+    )
+
+    request_monitor: _ExecutorMonitor
+    probe_monitor: _ExecutorMonitor
+
+    def _sample_local_wedge() -> tuple[
+        float | None, float | None, float | None
+    ]:
+        abandoned_elapsed = modal_async_abandoned_elapsed()
+        if abandoned_elapsed is None:
+            abandoned_fallback = modal_async_abandoned_duration()
+            abandoned_elapsed = (
+                abandoned_fallback if abandoned_fallback > 0 else None
+            )
+        return (
+            request_monitor.saturation_elapsed(_MODAL_EXECUTOR_SEMAPHORE),
+            probe_monitor.saturation_elapsed(_MODAL_PROBE_EXECUTOR_SEMAPHORE),
+            abandoned_elapsed,
+        )
+
+    def _publish_peer_health() -> None:
+        if peer_health is None:
+            return
+        peer_health.publish(sample=_sample_local_wedge)
+
+    request_monitor = _ExecutorMonitor(
+        capacity=MODAL_EXECUTOR_MAX_WORKERS,
+        time_source=circuits.now,
+        on_transition=_publish_peer_health,
+    )
+    probe_monitor = _ExecutorMonitor(
+        capacity=MODAL_PROBE_EXECUTOR_MAX_WORKERS,
+        time_source=circuits.now,
+        on_transition=_publish_peer_health,
+    )
+    if peer_health is not None:
+        # Keep the weak listener alive for the lifetime of this Flask app so
+        # abandonment starts/completions immediately refresh peer health state
+        # without waiting for a probe to land on this worker.
+        app.extensions["policyengine_peer_health_publisher"] = (
+            _publish_peer_health
+        )
+        register_modal_abandonment_listener(_publish_peer_health)
+
+    def _gateway_wedge_reason(threshold_seconds: float) -> str | None:
+        if peer_health is not None:
+            request_elapsed, probe_elapsed, abandoned_elapsed = (
+                peer_health.publish(sample=_sample_local_wedge)
+            )
+        else:
+            request_elapsed, probe_elapsed, abandoned_elapsed = (
+                _sample_local_wedge()
+            )
+        abandoned_for = (
+            abandoned_elapsed if abandoned_elapsed is not None else 0.0
+        )
+        if (
+            request_elapsed is not None
+            and request_elapsed >= threshold_seconds
+        ):
+            return (
+                "Modal request executor has been saturated for "
+                f"{request_elapsed:.1f}s"
+            )
+        if probe_elapsed is not None and probe_elapsed >= threshold_seconds:
+            return (
+                "Modal probe executor has been saturated for "
+                f"{probe_elapsed:.1f}s"
+            )
+        if abandoned_for >= threshold_seconds:
+            return (
+                "Modal async dispatch has abandoned tasks stuck for "
+                f"{abandoned_for:.1f}s"
+            )
+        if peer_health is not None:
+            return peer_health.peer_wedge_reason(threshold_seconds)
+        return None
 
     @app.before_request
     def _reject_paths_workers_would_route_differently() -> Response | None:
@@ -473,6 +1028,10 @@ def create_gateway_app(
 
     @app.get("/liveness_check")
     def liveness_check() -> Response:
+        wedge_reason = _gateway_wedge_reason(liveness_saturation_timeout)
+        if wedge_reason is not None:
+            LOGGER.warning("Gateway liveness check failed: %s", wedge_reason)
+            return _gateway_unavailable_response(wedge_reason)
         return Response("OK", status=200, mimetype="text/plain")
 
     @app.get("/readiness_check")
@@ -485,6 +1044,10 @@ def create_gateway_app(
             return _gateway_unavailable_response(
                 "No current failover channel is configured"
             )
+        wedge_reason = _gateway_wedge_reason(readiness_saturation_timeout)
+        if wedge_reason is not None:
+            LOGGER.warning("Gateway readiness check failed: %s", wedge_reason)
+            return _gateway_unavailable_response(wedge_reason)
         return Response("OK", status=200, mimetype="text/plain")
 
     @app.get("/versions")
@@ -572,6 +1135,9 @@ def create_gateway_app(
                 modal_request_timeout_seconds=request_timeout,
                 modal_probe_timeout_seconds=probe_timeout,
                 modal_canary_timeout_seconds=canary_timeout,
+                request_monitor=request_monitor,
+                probe_monitor=probe_monitor,
+                readiness_saturation_seconds=readiness_saturation_timeout,
             )
             set_attribute("backend", backend)
             return _with_gateway_headers(
@@ -619,13 +1185,26 @@ def _configured_auth0_client_id_attributor() -> Callable[
     return attribute_client_id
 
 
-def call_modal_worker(app_name: str, payload: WorkerRequest) -> Response:
+def call_modal_worker(
+    app_name: str,
+    payload: WorkerRequest,
+    *,
+    timeout_seconds: float | None = None,
+) -> Response:
     return response_from_worker_result(
-        _call_modal_worker_dispatch(app_name, payload)
+        _call_modal_worker_dispatch(
+            app_name,
+            payload,
+            timeout_seconds=timeout_seconds,
+        )
     )
 
 
-def probe_modal_worker(app_name: str) -> None:
+def probe_modal_worker(
+    app_name: str,
+    *,
+    timeout_seconds: float | None = None,
+) -> None:
     result = _call_modal_worker_dispatch(
         app_name,
         {
@@ -635,12 +1214,13 @@ def probe_modal_worker(app_name: str) -> None:
             "headers": {},
             "body": b"",
         },
+        timeout_seconds=timeout_seconds,
     )
     if int(result["status_code"]) != 200:
         raise ModalBackendUnavailable("Modal worker liveness check failed")
 
 
-def probe_modal_canary() -> None:
+def probe_modal_canary(*, timeout_seconds: float | None = None) -> None:
     import modal
 
     app_name = os.getenv(MODAL_CANARY_APP_NAME_ENV, MODAL_CANARY_APP_NAME)
@@ -656,7 +1236,10 @@ def probe_modal_canary() -> None:
                 function_name,
             )
         with segment(SegmentName.MODAL_REMOTE_EXECUTION, backend="modal"):
-            result = canary_function.remote()
+            result = call_modal_function(
+                canary_function,
+                timeout_seconds=timeout_seconds,
+            )
     except Exception as exc:
         raise ModalBackendUnavailable(str(exc)) from exc
     if not isinstance(result, dict) or result.get("ok") is not True:
@@ -666,6 +1249,8 @@ def probe_modal_canary() -> None:
 def _call_modal_worker_dispatch(
     app_name: str,
     payload: WorkerRequest,
+    *,
+    timeout_seconds: float | None = None,
 ) -> WorkerResult:
     environment = os.getenv(MODAL_ENVIRONMENT_ENV, "").strip()
     try:
@@ -673,6 +1258,7 @@ def _call_modal_worker_dispatch(
             app_name,
             payload,
             environment_name=environment or None,
+            timeout_seconds=timeout_seconds,
         )
     except Exception as exc:
         raise ModalBackendUnavailable(str(exc)) from exc
@@ -784,6 +1370,9 @@ def _route_to_backend(
     modal_request_timeout_seconds: float,
     modal_probe_timeout_seconds: float,
     modal_canary_timeout_seconds: float,
+    request_monitor: _ExecutorMonitor | None = None,
+    probe_monitor: _ExecutorMonitor | None = None,
+    readiness_saturation_seconds: float = READINESS_SATURATION_SECONDS,
 ) -> tuple[Response, str]:
     force_backend = os.getenv(FORCE_BACKEND_ENV, "").strip().lower()
     if force_backend == "cloud_run":
@@ -810,6 +1399,8 @@ def _route_to_backend(
                 warm_fallback=warm_fallback,
                 modal_probe_timeout_seconds=modal_probe_timeout_seconds,
                 modal_canary_timeout_seconds=modal_canary_timeout_seconds,
+                request_monitor=request_monitor,
+                probe_monitor=probe_monitor,
             )
         if circuits.is_open(resolved.channel):
             _record_failover_event(
@@ -828,18 +1419,52 @@ def _route_to_backend(
             response = _run_modal_operation(
                 lambda: call_modal(resolved.modal_app_name, payload),
                 timeout_seconds=modal_request_timeout_seconds,
+                monitor=request_monitor,
             )
-        circuits.record_success(resolved.channel, policy)
+        circuits.record_success(resolved.channel, policy, source="request")
         return response, "modal"
     except ModalExecutorSaturated:
-        # The gateway's own request executor is full. That is a local capacity
-        # limit, not a Modal outage, so shed load with a 503 without recording
-        # circuit-breaker failure evidence or triggering a fallback.
         record_event(
             "modal_executor_saturated",
             channel=resolved.channel,
             backend="none",
         )
+        # Brief saturation sheds load locally without tripping the breaker.
+        # Sustained saturation past the readiness threshold means this
+        # worker's Modal dispatch path is wedged, so fail over instead of
+        # returning 503 with primary_state=healthy indefinitely (#1633).
+        if force_backend != "modal" and (
+            circuits.is_open(resolved.channel)
+            or (
+                request_monitor is not None
+                and request_monitor.saturation_duration(
+                    _MODAL_EXECUTOR_SEMAPHORE
+                )
+                >= readiness_saturation_seconds
+            )
+        ):
+            _log_modal_status_after_threshold(
+                resolved.channel,
+                circuits=circuits,
+                check_modal_status=check_modal_status,
+            )
+            if circuits.open(resolved.channel):
+                _record_failover_event(
+                    "modal_circuit_opened",
+                    channel=resolved.channel,
+                    reason="modal_executor_saturated",
+                )
+                warm_fallback(resolved)
+            _record_failover_event(
+                "fallback_selected",
+                reason="modal_executor_saturated",
+                channel=resolved.channel,
+            )
+            return _route_to_fallback_or_503(
+                resolved,
+                payload,
+                call_fallback=call_fallback,
+            )
         return _backend_unavailable_response(resolved), "none"
     except ModalBackendUnavailable:
         record_event(
@@ -849,7 +1474,24 @@ def _route_to_backend(
         )
         if force_backend == "modal":
             return _backend_unavailable_response(resolved), "none"
-        if circuits.record_failure(resolved.channel, policy):
+        threshold_reached = circuits.record_failure(
+            resolved.channel, policy, source="request"
+        )
+        if circuits.is_open(resolved.channel):
+            _record_failover_event(
+                "fallback_selected",
+                reason="modal_circuit_open",
+                channel=resolved.channel,
+            )
+            return _route_to_fallback_or_503(
+                resolved,
+                payload,
+                call_fallback=call_fallback,
+            )
+        unconfirmed_reached = circuits.unconfirmed_threshold_reached(
+            resolved.channel, policy
+        )
+        if threshold_reached or unconfirmed_reached:
             _log_modal_status_after_threshold(
                 resolved.channel,
                 circuits=circuits,
@@ -858,13 +1500,14 @@ def _route_to_backend(
             if _modal_canary_confirms_outage(
                 probe_canary=probe_canary,
                 timeout_seconds=modal_canary_timeout_seconds,
+                probe_monitor=probe_monitor,
             ):
-                circuits.open(resolved.channel)
-                _record_failover_event(
-                    "modal_circuit_opened",
-                    channel=resolved.channel,
-                )
-                warm_fallback(resolved)
+                if circuits.open(resolved.channel):
+                    _record_failover_event(
+                        "modal_circuit_opened",
+                        channel=resolved.channel,
+                    )
+                    warm_fallback(resolved)
                 _record_failover_event(
                     "fallback_selected",
                     reason="modal_canary_confirmed",
@@ -875,6 +1518,59 @@ def _route_to_backend(
                     payload,
                     call_fallback=call_fallback,
                 )
+            if circuits.is_open(resolved.channel):
+                _record_failover_event(
+                    "fallback_selected",
+                    reason="modal_circuit_open",
+                    channel=resolved.channel,
+                )
+                return _route_to_fallback_or_503(
+                    resolved,
+                    payload,
+                    call_fallback=call_fallback,
+                )
+            if unconfirmed_reached or circuits.unconfirmed_threshold_reached(
+                resolved.channel, policy
+            ):
+                if circuits.open(resolved.channel):
+                    _record_failover_event(
+                        "modal_circuit_opened",
+                        channel=resolved.channel,
+                        reason="sustained_request_failures",
+                    )
+                    warm_fallback(resolved)
+                _record_failover_event(
+                    "fallback_selected",
+                    reason="modal_request_failures_sustained",
+                    channel=resolved.channel,
+                )
+                return _route_to_fallback_or_503(
+                    resolved,
+                    payload,
+                    call_fallback=call_fallback,
+                )
+            if circuits.is_open(resolved.channel):
+                _record_failover_event(
+                    "fallback_selected",
+                    reason="modal_circuit_open",
+                    channel=resolved.channel,
+                )
+                return _route_to_fallback_or_503(
+                    resolved,
+                    payload,
+                    call_fallback=call_fallback,
+                )
+        if circuits.is_open(resolved.channel):
+            _record_failover_event(
+                "fallback_selected",
+                reason="modal_circuit_open",
+                channel=resolved.channel,
+            )
+            return _route_to_fallback_or_503(
+                resolved,
+                payload,
+                call_fallback=call_fallback,
+            )
         return _backend_unavailable_response(resolved), "none"
 
 
@@ -889,6 +1585,8 @@ def _refresh_modal_circuit(
     warm_fallback: Callable[[ResolvedFailoverChannel], None],
     modal_probe_timeout_seconds: float,
     modal_canary_timeout_seconds: float,
+    request_monitor: _ExecutorMonitor | None = None,
+    probe_monitor: _ExecutorMonitor | None = None,
 ) -> None:
     if circuits.is_open(resolved.channel):
         _refresh_open_modal_circuit(
@@ -899,6 +1597,8 @@ def _refresh_modal_circuit(
             probe_canary=probe_canary,
             modal_probe_timeout_seconds=modal_probe_timeout_seconds,
             modal_canary_timeout_seconds=modal_canary_timeout_seconds,
+            request_monitor=request_monitor,
+            probe_monitor=probe_monitor,
         )
         return
 
@@ -910,14 +1610,15 @@ def _refresh_modal_circuit(
             _run_modal_probe(
                 lambda: probe_modal(resolved.modal_app_name),
                 timeout_seconds=modal_probe_timeout_seconds,
+                monitor=probe_monitor,
             )
-        circuits.record_success(resolved.channel, policy)
+        circuits.record_success(resolved.channel, policy, source="probe")
     except ModalExecutorSaturated:
         # Could not run an independent probe; skip it without recording a
         # Modal failure on the circuit.
         return
     except ModalBackendUnavailable:
-        if circuits.record_failure(resolved.channel, policy):
+        if circuits.record_failure(resolved.channel, policy, source="probe"):
             _log_modal_status_after_threshold(
                 resolved.channel,
                 circuits=circuits,
@@ -926,14 +1627,15 @@ def _refresh_modal_circuit(
             if _modal_canary_confirms_outage(
                 probe_canary=probe_canary,
                 timeout_seconds=modal_canary_timeout_seconds,
+                probe_monitor=probe_monitor,
             ):
-                circuits.open(resolved.channel)
-                _record_failover_event(
-                    "modal_circuit_opened",
-                    channel=resolved.channel,
-                    source="probe",
-                )
-                warm_fallback(resolved)
+                if circuits.open(resolved.channel):
+                    _record_failover_event(
+                        "modal_circuit_opened",
+                        channel=resolved.channel,
+                        source="probe",
+                    )
+                    warm_fallback(resolved)
 
 
 def _refresh_open_modal_circuit(
@@ -945,10 +1647,18 @@ def _refresh_open_modal_circuit(
     probe_canary: Callable[[], None],
     modal_probe_timeout_seconds: float,
     modal_canary_timeout_seconds: float,
+    request_monitor: _ExecutorMonitor | None = None,
+    probe_monitor: _ExecutorMonitor | None = None,
 ) -> None:
     if not circuits.ready_for_recovery_probe(resolved.channel, policy):
         return
     if not circuits.should_probe(resolved.channel):
+        return
+    # Do not close an open circuit (or emit a false "recovered" alert) while
+    # the request executor itself has no free capacity to serve Modal traffic.
+    if request_monitor is not None and request_monitor.is_saturated(
+        _MODAL_EXECUTOR_SEMAPHORE
+    ):
         return
     circuits.record_probe_attempt(resolved.channel)
     try:
@@ -956,12 +1666,18 @@ def _refresh_open_modal_circuit(
             _run_modal_probe(
                 probe_canary,
                 timeout_seconds=modal_canary_timeout_seconds,
+                monitor=probe_monitor,
             )
         with segment(SegmentName.MODAL_PROBE, backend="modal"):
             _run_modal_probe(
                 lambda: probe_modal(resolved.modal_app_name),
                 timeout_seconds=modal_probe_timeout_seconds,
+                monitor=probe_monitor,
             )
+        if request_monitor is not None and request_monitor.is_saturated(
+            _MODAL_EXECUTOR_SEMAPHORE
+        ):
+            return
         recovered = circuits.record_recovery_success(resolved.channel, policy)
         if recovered:
             _record_failover_event(
@@ -1013,12 +1729,14 @@ def _modal_canary_confirms_outage(
     *,
     probe_canary: Callable[[], None],
     timeout_seconds: float,
+    probe_monitor: _ExecutorMonitor | None = None,
 ) -> bool:
     try:
         with segment(SegmentName.MODAL_CANARY, backend="modal"):
             _run_modal_probe(
                 probe_canary,
                 timeout_seconds=timeout_seconds,
+                monitor=probe_monitor,
             )
         return False
     except ModalExecutorSaturated:
@@ -1129,27 +1847,58 @@ def _run_modal_operation(
     operation: Callable[[], Any],
     *,
     timeout_seconds: float,
-    executor: concurrent.futures.ThreadPoolExecutor = _MODAL_EXECUTOR,
-    semaphore: threading.BoundedSemaphore = _MODAL_EXECUTOR_SEMAPHORE,
+    executor: concurrent.futures.ThreadPoolExecutor | None = None,
+    semaphore: threading.BoundedSemaphore | None = None,
+    monitor: _ExecutorMonitor | None = None,
 ) -> Any:
-    if not semaphore.acquire(blocking=False):
+    target_executor = _MODAL_EXECUTOR if executor is None else executor
+    target_semaphore = (
+        _MODAL_EXECUTOR_SEMAPHORE if semaphore is None else semaphore
+    )
+    if monitor is not None:
+        acquired = monitor.try_acquire(target_semaphore)
+    else:
+        acquired = target_semaphore.acquire(blocking=False)
+    if not acquired:
         raise ModalExecutorSaturated("Modal operation executor is saturated")
 
     try:
         context = copy_context()
-        future = executor.submit(context.run, operation)
+        future = target_executor.submit(context.run, operation)
     except Exception:
-        semaphore.release()
+        if monitor is not None:
+            monitor.release(target_semaphore, saturated=False)
+        else:
+            target_semaphore.release()
         raise
 
-    future.add_done_callback(lambda _: semaphore.release())
-    try:
-        return future.result(timeout=timeout_seconds)
-    except concurrent.futures.TimeoutError as exc:
+    def _release_permit(done_future: concurrent.futures.Future[Any]) -> None:
+        if monitor is not None:
+            saturated = False
+            if not done_future.cancelled():
+                try:
+                    saturated = isinstance(
+                        done_future.exception(), ModalExecutorSaturated
+                    )
+                except BaseException:
+                    saturated = False
+            monitor.release(target_semaphore, saturated=saturated)
+        else:
+            target_semaphore.release()
+
+    future.add_done_callback(_release_permit)
+    done, _ = concurrent.futures.wait([future], timeout=timeout_seconds)
+    if not done:
         future.cancel()
         raise ModalBackendUnavailable(
             f"Modal operation timed out after {timeout_seconds:g}s"
-        ) from exc
+        )
+    try:
+        return future.result()
+    except ModalExecutorSaturated:
+        if monitor is not None:
+            monitor.record_injected_saturation()
+        raise
     except ModalBackendUnavailable:
         raise
     except Exception as exc:
@@ -1160,6 +1909,7 @@ def _run_modal_probe(
     operation: Callable[[], Any],
     *,
     timeout_seconds: float,
+    monitor: _ExecutorMonitor | None = None,
 ) -> Any:
     """Run a health probe / canary check on the dedicated probe executor."""
     return _run_modal_operation(
@@ -1167,6 +1917,7 @@ def _run_modal_probe(
         timeout_seconds=timeout_seconds,
         executor=_MODAL_PROBE_EXECUTOR,
         semaphore=_MODAL_PROBE_EXECUTOR_SEMAPHORE,
+        monitor=monitor,
     )
 
 
@@ -1177,7 +1928,9 @@ def _modal_operation_timeout_seconds(
     legacy_timeout_seconds: float | None = None,
 ) -> float:
     if legacy_timeout_seconds is not None:
-        return max(legacy_timeout_seconds, 0.001)
+        return _positive_finite_float(
+            legacy_timeout_seconds, "modal_timeout_seconds"
+        )
     raw_value = os.getenv(env_var, "") or os.getenv(
         "HOUSEHOLD_FAILOVER_MODAL_TIMEOUT_SECONDS",
         "",
@@ -1190,6 +1943,24 @@ def modal_circuit_policy_from_env() -> ModalCircuitPolicy:
         failure_min_count=_operation_int_from_env(
             "HOUSEHOLD_FAILOVER_MODAL_FAILURE_MIN_COUNT",
             MODAL_FAILURE_MIN_COUNT,
+            minimum=1,
+        ),
+        unconfirmed_failure_min_count=_operation_int_from_env(
+            "HOUSEHOLD_FAILOVER_MODAL_UNCONFIRMED_FAILURE_MIN_COUNT",
+            MODAL_UNCONFIRMED_FAILURE_MIN_COUNT,
+            minimum=1,
+        ),
+        unconfirmed_failure_window_seconds=_operation_timeout_seconds(
+            "HOUSEHOLD_FAILOVER_MODAL_UNCONFIRMED_FAILURE_WINDOW_SECONDS",
+            MODAL_UNCONFIRMED_FAILURE_WINDOW_SECONDS,
+        ),
+        sustained_failure_seconds=_operation_timeout_seconds(
+            "HOUSEHOLD_FAILOVER_MODAL_SUSTAINED_FAILURE_SECONDS",
+            MODAL_SUSTAINED_FAILURE_SECONDS,
+        ),
+        sustained_failure_min_count=_operation_int_from_env(
+            "HOUSEHOLD_FAILOVER_MODAL_SUSTAINED_FAILURE_MIN_COUNT",
+            MODAL_SUSTAINED_FAILURE_MIN_COUNT,
             minimum=1,
         ),
         failure_rate=min(
@@ -1213,6 +1984,12 @@ def modal_circuit_policy_from_env() -> ModalCircuitPolicy:
             minimum=1,
         ),
     )
+
+
+def _positive_finite_float(value: float, name: str) -> float:
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite")
+    return max(value, 0.001)
 
 
 def _operation_int_from_env(
@@ -1247,6 +2024,8 @@ def _operation_timeout_seconds_from_value(
     try:
         timeout = float(raw_value)
     except ValueError:
+        return default
+    if not math.isfinite(timeout):
         return default
     return max(timeout, 0.001)
 
