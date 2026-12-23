@@ -5,13 +5,16 @@ Production code imports ``modal`` lazily inside functions, so patching
 imports resolve to the fake. The fake covers the worker-dispatch surface:
 ``modal.Cls.from_name`` / ``modal.Function.from_name`` lookups (including
 the pre-#1528 function-shaped fallback), ``.remote`` and
-``.spawn().get(timeout=...)`` invocation, and
+``.spawn.aio()`` / ``.get.aio(timeout=...)`` invocation, and
 ``modal.exception.NotFoundError``.
 """
 
 from __future__ import annotations
 
+import asyncio
 import sys
+import threading
+import time
 import types
 from dataclasses import dataclass, field
 from typing import Any
@@ -36,12 +39,19 @@ class FakeWorkerDispatch:
     expected_environment_name: str | None = None
     cls_lookup_error: Exception | None = None
     function_lookup_error: Exception | None = None
+    # The step that never returns: "spawn" or "get". ``remote`` does both.
+    hang_at: str | None = None
+    # How long a "remote" call takes.
+    delay_seconds: float = 0
+    release: threading.Event = field(default_factory=threading.Event)
     calls: int = 0
     get_timeouts: list[float | None] = field(default_factory=list)
+    payloads: list[Any] = field(default_factory=list)
 
     def dispatch(self, payload: dict, timeout: float | None) -> dict:
         self.calls += 1
         self.get_timeouts.append(timeout)
+        self.payloads.append(payload)
         result = self.results[min(self.calls - 1, len(self.results) - 1)]
         if isinstance(result, Exception):
             raise result
@@ -57,22 +67,34 @@ class FakeWorkerDispatch:
 
 
 def install_fake_modal(monkeypatch, worker: FakeWorkerDispatch) -> None:
-    class _FakeFunctionCall:
-        def __init__(self, payload):
-            self._payload = payload
+    async def _hang_if(step):
+        if worker.hang_at == step:
+            await asyncio.Event().wait()
 
-        def get(self, timeout=None):
-            return worker.dispatch(self._payload, timeout)
-
-    class _FakeMethod:
-        def remote(self, payload):
+    def _fake_method():
+        def remote(payload=None):
+            if worker.hang_at is not None:
+                # ``remote`` covers every step. A blocked thread can't be
+                # cancelled, so the test releases it.
+                worker.release.wait()
+            time.sleep(worker.delay_seconds)
             return worker.dispatch(payload, None)
 
-        def spawn(self, payload):
-            return _FakeFunctionCall(payload)
+        async def spawn(payload=None):
+            await _hang_if("spawn")
+
+            async def get(timeout=None):
+                await _hang_if("get")
+                return worker.dispatch(payload, timeout)
+
+            return types.SimpleNamespace(get=types.SimpleNamespace(aio=get))
+
+        return types.SimpleNamespace(
+            remote=remote, spawn=types.SimpleNamespace(aio=spawn)
+        )
 
     class _FakeInstance:
-        handle_household_request = _FakeMethod()
+        handle_household_request = _fake_method()
 
     class _FakeCls:
         @staticmethod
@@ -86,11 +108,11 @@ def install_fake_modal(monkeypatch, worker: FakeWorkerDispatch) -> None:
     class _FakeFunction:
         @staticmethod
         def from_name(app_name, function_name, environment_name=None):
-            assert function_name == "handle_household_request"
+            assert function_name in ("handle_household_request", "ping")
             worker.check_lookup(app_name, environment_name)
             if worker.function_lookup_error is not None:
                 raise worker.function_lookup_error
-            return _FakeMethod()
+            return _fake_method()
 
     fake_modal = types.SimpleNamespace(
         Cls=_FakeCls,

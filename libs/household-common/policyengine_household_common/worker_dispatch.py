@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any, NotRequired, TypedDict
 
 from policyengine_household_common.observability.segments import SegmentName
@@ -102,7 +103,8 @@ def call_modal_worker_dispatch(
     top-level ``handle_household_request`` function; fall back to that shape
     when the class is not present.
 
-    ``timeout_seconds`` bounds the wait for the dispatch result; without it
+    ``timeout_seconds`` bounds the dispatch and the wait for its result
+    (see ``call_with_deadline``); without it
     Modal waits indefinitely, including for an input queued behind a
     container that never finishes booting.
     """
@@ -147,4 +149,22 @@ def _dispatch_result(
 ) -> WorkerResult:
     if timeout_seconds is None:
         return method.remote(payload)
-    return method.spawn(payload).get(timeout=timeout_seconds)
+    return call_with_deadline(method, payload, timeout_seconds=timeout_seconds)
+
+
+def call_with_deadline(
+    function: Any, *args: Any, timeout_seconds: float
+) -> Any:
+    """Call a Modal function and stop waiting after ``timeout_seconds``.
+
+    ``function.spawn(...).get(timeout=...)`` is not enough: ``spawn`` itself
+    waits for Modal's servers, with no limit. Cancelling the async version
+    ends the call at either step, so the calling thread is free again.
+    """
+
+    async def call() -> Any:
+        async with asyncio.timeout(timeout_seconds):
+            handle = await function.spawn.aio(*args)
+            return await handle.get.aio(timeout=timeout_seconds)
+
+    return asyncio.run(call())

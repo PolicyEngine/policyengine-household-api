@@ -93,6 +93,13 @@ worker `exited with code 1`.
   at zero. If an idle channel was on its fallback worker, its next requests go
   to Modal until enough of them fail again.
 
+Health probes and the canary work differently. Each is cancelled at its own
+timeout (5 seconds by default), so a hung one gives its probe slot back and an
+open circuit can still close. Do not put the same deadline on requests alone.
+Modal's client keeps using a connection that has gone silent, so later calls
+on it would hang too, and with no call left running the process would not be
+replaced.
+
 ## Deployment Workflow
 
 Mirror the existing staged Modal release pathway:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 from contextvars import copy_context
 from dataclasses import dataclass
+from functools import partial
 import http.client
 import json
 import logging
@@ -83,6 +84,7 @@ from policyengine_household_common.version_routing import VersionRoutingError
 from policyengine_household_common.worker_dispatch import (
     GATEWAY_RATE_LIMITED_PAYLOAD_KEY,
     call_modal_worker_dispatch,
+    call_with_deadline,
 )
 
 
@@ -504,8 +506,6 @@ def create_gateway_app(
     app.config["MAX_CONTENT_LENGTH"] = max_content_length_bytes()
     load_manifest = manifest_loader or GcsFailoverManifestLoader()
     call_modal = modal_request or call_modal_worker
-    probe_modal = modal_health_probe or probe_modal_worker
-    probe_canary = modal_canary_probe or probe_modal_canary
     call_fallback = fallback_request or call_cloud_run_worker
     check_modal_status = modal_status_checker or fetch_modal_status
     warm_fallback = fallback_warmup or warm_cloud_run_worker
@@ -540,6 +540,17 @@ def create_gateway_app(
             MODAL_PROBE_TIMEOUT_SECONDS,
             legacy_timeout_seconds=modal_timeout_seconds,
         )
+    )
+
+    # A probe that hangs would keep its slot in the probe pool. With the pool
+    # full, an open circuit could never close. Requests get no deadline of
+    # their own: a call that ends early hides a dead connection, which stays
+    # in use until _check_for_restart replaces the process.
+    probe_modal = modal_health_probe or partial(
+        probe_modal_worker, timeout_seconds=probe_timeout
+    )
+    probe_canary = modal_canary_probe or partial(
+        probe_modal_canary, timeout_seconds=canary_timeout
     )
 
     @app.before_request
@@ -733,7 +744,9 @@ def call_modal_worker(app_name: str, payload: WorkerRequest) -> Response:
     )
 
 
-def probe_modal_worker(app_name: str) -> None:
+def probe_modal_worker(
+    app_name: str, *, timeout_seconds: float | None = None
+) -> None:
     result = _call_modal_worker_dispatch(
         app_name,
         {
@@ -743,12 +756,13 @@ def probe_modal_worker(app_name: str) -> None:
             "headers": {},
             "body": b"",
         },
+        timeout_seconds=timeout_seconds,
     )
     if int(result["status_code"]) != 200:
         raise ModalBackendUnavailable("Modal worker liveness check failed")
 
 
-def probe_modal_canary() -> None:
+def probe_modal_canary(*, timeout_seconds: float | None = None) -> None:
     import modal
 
     app_name = os.getenv(MODAL_CANARY_APP_NAME_ENV, MODAL_CANARY_APP_NAME)
@@ -764,7 +778,13 @@ def probe_modal_canary() -> None:
                 function_name,
             )
         with segment(SegmentName.MODAL_REMOTE_EXECUTION, backend="modal"):
-            result = canary_function.remote()
+            result = (
+                canary_function.remote()
+                if timeout_seconds is None
+                else call_with_deadline(
+                    canary_function, timeout_seconds=timeout_seconds
+                )
+            )
     except Exception as exc:
         raise ModalBackendUnavailable(str(exc)) from exc
     if not isinstance(result, dict) or result.get("ok") is not True:
@@ -774,6 +794,8 @@ def probe_modal_canary() -> None:
 def _call_modal_worker_dispatch(
     app_name: str,
     payload: WorkerRequest,
+    *,
+    timeout_seconds: float | None = None,
 ) -> WorkerResult:
     environment = os.getenv(MODAL_ENVIRONMENT_ENV, "").strip()
     try:
@@ -781,6 +803,7 @@ def _call_modal_worker_dispatch(
             app_name,
             payload,
             environment_name=environment or None,
+            timeout_seconds=timeout_seconds,
         )
     except Exception as exc:
         raise ModalBackendUnavailable(str(exc)) from exc
