@@ -1,3 +1,10 @@
+## [0.34.10] - 2026-12-23
+
+### Fixed
+
+- Accept household axes that carry fields the calculation doesn't read, such as `target`.
+
+
 ## [0.34.9] - 2026-12-23
 
 ### Fixed
