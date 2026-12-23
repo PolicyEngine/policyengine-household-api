@@ -1,0 +1,70 @@
+"""The gateway checks the format of a household's text values."""
+
+import json
+
+import pytest
+
+from policyengine_household_common.household_text import (
+    HouseholdTextError,
+    check_household_text,
+)
+
+
+def _body(value):
+    return json.dumps(
+        {"household": {"people": {"you": {"age": {"2026": value}}}}}
+    ).encode()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [40, None, True, "40", "-1.5e3", "CA", "SINGLE", "06037", "2026-01-01"]
+    + ["Kings County", ""],
+)
+def test__values_a_variable_may_take__pass(value):
+    check_household_text(_body(value))
+
+
+@pytest.mark.parametrize("value", ["12 apples!", "abc?", "a" * 101, "a\nb"])
+def test__other_text__is_refused(value):
+    with pytest.raises(HouseholdTextError) as error:
+        check_household_text(_body(value))
+    assert "household/people/you/age/2026" in str(error.value)
+    assert value not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "household",
+    [
+        {"people": {"you": {"age": "abc?"}}},
+        {"person": {"age": {"2026": "abc?"}}},
+        {"age": {"2026": "abc?"}},
+        {"age": "abc?"},
+    ],
+)
+def test__every_household_shape__is_checked(household):
+    with pytest.raises(HouseholdTextError):
+        check_household_text(json.dumps({"household": household}).encode())
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"not json",
+        b"\xff\xfe\xfa",
+        b"[]",
+        b'{"household": null}',
+        json.dumps(
+            {
+                "household": {
+                    "people": {"Ana (parent)": {}},
+                    "households": {"home": {"members": ["Ana (parent)"]}},
+                    "axes": [[{"name": "age", "min": 0, "max": 1}]],
+                }
+            }
+        ).encode(),
+    ],
+)
+def test__names_and_other_bodies__are_left_to_the_worker(body):
+    check_household_text(body)

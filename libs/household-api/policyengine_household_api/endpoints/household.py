@@ -21,6 +21,7 @@ from policyengine_household_common.observability.segments import SegmentName
 from policyengine_household_common.deprecated_inputs import (
     drop_deprecated_inputs,
 )
+from policyengine_household_api.utils.number_inputs import read_number_inputs
 from policyengine_household_api.utils.variable_validation import (
     validate_household_variables,
 )
@@ -194,8 +195,10 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
         len(deprecation_warnings),
     )
 
-    # Validate inbound period data before reaching the compute layer.
+    # Validate inbound values and period data before reaching the compute layer.
     try:
+        with segment(SegmentName.PAYLOAD_VALIDATION):
+            read_number_inputs(household_json, country.tax_benefit_system)
         with segment(SegmentName.PERIOD_VALIDATION):
             validate_period_keys(household_json, country.tax_benefit_system)
             validate_period_budgets(

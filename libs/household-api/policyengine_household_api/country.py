@@ -5,6 +5,7 @@ from policyengine_core.taxbenefitsystems import TaxBenefitSystem
 from policyengine_household_api.constants import COUNTRY_PACKAGE_VERSIONS
 from typing import Union
 from policyengine_household_api.utils.json import get_safe_json
+from policyengine_household_api.utils.number_inputs import read_number_inputs
 from policyengine_core.parameters import (
     ParameterNode,
     Parameter,
@@ -1013,7 +1014,8 @@ class PolicyEngineCountry:
         )
 
         system, simulation = self._build_simulation(
-            normalized_household, reform
+            read_number_inputs(normalized_household, self.tax_benefit_system),
+            reform,
         )
 
         # Independent clone for the response-building loop below, which

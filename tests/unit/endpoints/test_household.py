@@ -35,6 +35,22 @@ class TestCalculateEndpoint:
             "dataset": None,
         }
 
+    def test__given_text_for_a_number__returns_400(self, client):
+        response = client.post(
+            "/us/calculate",
+            json={
+                "household": {
+                    "people": {"you": {"age": {"2026": "12 apples"}}}
+                }
+            },
+            headers=self.auth_headers,
+        )
+
+        assert response.status_code == 400
+        assert json.loads(response.data)["message"] == (
+            "Value at `people/you/age/2026` must be a number, but it is text."
+        )
+
     def test__given_removed_ai_analysis_endpoint__returns_404(self, client):
         response = client.post(
             "/us/ai-analysis",
