@@ -16,6 +16,9 @@ _LONGEST_TEXT_VALUE = 100
 _DEEPEST_HOUSEHOLD = 20
 _TEXT_VALUE = re.compile(r"[\w .,+\-/:&]*")
 _MEMBERS_KEY = "members"
+_AXES_KEY = "axes"
+# The axis fields policyengine-core reads. Any other is left alone.
+_AXIS_FIELDS = frozenset({"name", "period", "min", "max", "count", "index"})
 
 
 class HouseholdTextError(ValueError):
@@ -43,7 +46,7 @@ def check_household_text(body: bytes) -> None:
     A body that isn't a JSON object is left to the worker, which reads the
     same bytes the same way. Names are not checked, since people name entities
     as they like: keys, and the names under ``members``, every model's one key
-    for a group's people.
+    for a group's people. Nor are axis fields policyengine-core doesn't read.
     """
     if not body:
         return
@@ -58,7 +61,23 @@ def check_household_text(body: bytes) -> None:
     household = payload.get("household")
     if isinstance(household, dict):
         check_household_depth(household)
-        _check_values(household, ("household",))
+        for key, value in household.items():
+            if key == _AXES_KEY:
+                value = _read_axis_fields(value)
+            _check_values(value, ("household", key))
+
+
+def _read_axis_fields(axes):
+    """Return the axes with only the fields policyengine-core reads."""
+    if isinstance(axes, list):
+        return [_read_axis_fields(axis) for axis in axes]
+    if isinstance(axes, dict):
+        return {
+            field: value
+            for field, value in axes.items()
+            if field in _AXIS_FIELDS
+        }
+    return axes
 
 
 def _check_values(value, path) -> None:

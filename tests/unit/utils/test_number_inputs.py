@@ -134,8 +134,47 @@ def test__calculate__checks_an_annual_value_its_months_replace(monkeypatch):
         country.calculate(household)
 
 
-@pytest.mark.parametrize("field", ["min", "max", "count", "index", "other"])
-def test__axis_text__is_a_number_but_for_its_name_and_period(field, us_system):
+@pytest.mark.parametrize(
+    "value", ["person", "Earnings ($)", "3", 3, None, ["abc"], {"a": "abc"}]
+)
+def test__an_axis_field_the_engine_does_not_read__is_left_alone(
+    value, us_system
+):
+    axis = {"name": "employment_income", "min": 0, "max": 9, "count": 2}
+    household = {"axes": [[axis | {"target": value}]]}
+    given = copy.deepcopy(household)
+
+    assert read_number_inputs(household, us_system) == given
+    assert household == given
+
+
+def test__an_axis_with_an_unread_field__gives_the_same_results():
+    country = COUNTRIES["us"]
+    axis = {
+        "name": "employment_income",
+        "period": "2026",
+        "min": 0,
+        "max": 50_000,
+        "count": 3,
+    }
+    household = {
+        "people": {"you": {"age": {"2026": 40}}},
+        "tax_units": {
+            "unit": {"members": ["you"], "income_tax": {"2026": None}}
+        },
+    }
+
+    plain, extra = (
+        country.calculate(copy.deepcopy(household) | {"axes": [[given]]})
+        for given in (axis, axis | {"target": "person"})
+    )
+
+    assert len(plain["tax_units"]["unit"]["income_tax"]["2026"]) == 3
+    assert extra["tax_units"] == plain["tax_units"]
+
+
+@pytest.mark.parametrize("field", ["min", "max", "count", "index"])
+def test__text_in_an_axis_number_field__must_write_a_number(field, us_system):
     axis = {
         "name": "employment_income",
         "period": "2026",
