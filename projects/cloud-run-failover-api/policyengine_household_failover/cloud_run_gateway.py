@@ -136,8 +136,8 @@ MODAL_STUCK_SECONDS = 300
 # With none for this long, it is idle and no longer does.
 BACKUP_IDLE_SECONDS = 300
 # The last resort. A restarting process normally ends with Gunicorn's drain,
-# which takes at most 30 seconds.
-RESTART_EXIT_SECONDS = 45
+# which takes at most ``graceful_timeout`` in gunicorn_config.py.
+RESTART_EXIT_SECONDS = 110
 MODAL_PROBE_EXECUTOR_MAX_WORKERS = 8
 
 # Real user requests to Modal run on this executor. Saturating it is a local
@@ -227,7 +227,9 @@ class CircuitRegistry:
     def backup_in_use(self, channel: str) -> bool:
         """Whether ``channel``, or any channel with recent requests, is on its
         backup. An open circuit is probed only when a request comes in, so
-        its last probe shows when it was last used."""
+        its last probe shows when it was last used. That holds while the
+        minimum open time (60 seconds by default) is below
+        ``BACKUP_IDLE_SECONDS``, because no probe runs before it is over."""
         with self._lock:
             now = self._time()
             return self._circuits[channel].is_open or any(

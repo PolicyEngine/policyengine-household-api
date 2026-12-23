@@ -12,7 +12,6 @@ import time
 import types
 
 from flask import Response, request
-import gunicorn.config
 import pytest
 
 from policyengine_household_failover import cloud_run_gateway as gateway
@@ -58,10 +57,11 @@ def test_worker_exit_ends_only_a_restarting_process(
     assert codes == expected
 
 
-def test_last_resort_comes_after_the_drain():
+def test_drain_outlasts_a_modal_call_and_last_resort_outlasts_the_drain():
     assert (
         gateway.RESTART_EXIT_SECONDS
-        > gunicorn.config.Config().graceful_timeout
+        > gunicorn_config.graceful_timeout
+        > gateway.MODAL_REQUEST_TIMEOUT_SECONDS
     )
 
 
@@ -126,7 +126,7 @@ def make_app():
 def test_gateway_worker_replaced(capfd, tmp_path):
     """A stuck process ends with its drain, and a new one takes over.
 
-    The 45-second last resort stays as it is, so requests here run out of
+    The 110-second last resort stays as it is, so requests here run out of
     time if the process doesn't end by itself.
     """
     config = start_script_config(tmp_path)

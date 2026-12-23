@@ -8,6 +8,10 @@ from __future__ import annotations
 
 from typing import Any
 
+# How long a stopping process may finish its open requests. The gateway gives
+# up on a Modal call after 90 seconds, so no good answer from Modal is cut off.
+graceful_timeout = 95
+
 
 def worker_exit(server: Any, worker: Any) -> None:
     """Let a process that asked for its own replacement end at once.
