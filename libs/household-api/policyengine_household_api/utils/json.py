@@ -23,6 +23,10 @@ def hash_object(o):
 
 
 def get_safe_json(value):
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, float) and np.isnan(value):
+        return None
     if isinstance(value, (int, float)):
         if value == np.inf:
             return ".inf"
@@ -33,6 +37,6 @@ def get_safe_json(value):
         return value
     if isinstance(value, dict):
         return {k: get_safe_json(v) for k, v in value.items()}
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [get_safe_json(v) for v in value]
     return None
