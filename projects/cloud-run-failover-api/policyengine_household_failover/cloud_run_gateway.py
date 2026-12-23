@@ -74,6 +74,10 @@ from policyengine_household_common.gateway import (
     json_error_response,
     response_from_worker_result,
 )
+from policyengine_household_common.household_text import (
+    HouseholdTextError,
+    check_household_text,
+)
 from policyengine_household_common.version_routing import VersionRoutingError
 from policyengine_household_common.worker_dispatch import (
     GATEWAY_RATE_LIMITED_PAYLOAD_KEY,
@@ -527,6 +531,14 @@ def create_gateway_app(
         body = request.get_data()
         set_attribute("country_id", country_id)
         set_attribute("endpoint", endpoint)
+
+        try:
+            check_household_text(body)
+        except HouseholdTextError as exc:
+            record_error(
+                exc, handled=True, status_code=400, include_stack=False
+            )
+            return json_error_response(str(exc), 400)
 
         try:
             with segment(SegmentName.MANIFEST_LOAD):
