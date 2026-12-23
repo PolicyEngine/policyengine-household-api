@@ -1,9 +1,9 @@
 """Check that a household's number inputs are numbers.
 
 A number variable takes a JSON number, a boolean or null. It also takes text
-that is exactly one written number of at most 100 characters, the longest text
-the gateway passes on, such as ``"1200"`` or ``"-1.5e3"``. Any other text is an input error. Enum, string, date and boolean variables keep
-the text they are given.
+that is exactly one written number of at most 100 characters, such as
+``"1200"`` or ``"-1.5e3"``. Any other text is an input error. Enum, string,
+date and boolean variables keep the text they are given.
 """
 
 from __future__ import annotations
@@ -51,8 +51,7 @@ def read_number_inputs(household: dict, system) -> dict:
     plural holding named records, an entity's singular holding one record, or
     else a variable. Text is refused under every name not known to take it,
     one the model lacks included, with a ``NumberInputError`` that says where
-    it is. So is text in an axis, other than its
-    variable's name and its period.
+    it is. So is text in an axis, other than its variable's name and its period.
     """
     roles = {
         entity.key: frozenset(
