@@ -51,6 +51,43 @@ class TestCalculateEndpoint:
             "Value at `people/you/age/2026` must be a number, but it is text."
         )
 
+    @pytest.mark.parametrize(
+        "household",
+        [
+            {"people": {"you": {"age": "12 apples"}}},
+            {"person": {"age": {"2026": "12 apples"}}},
+            {"age": {"2026": "12 apples"}},
+            {"people": {"you": {"age": {"2026": ["12 apples"]}}}},
+        ],
+    )
+    def test__given_text_in_any_layout__does_not_repeat_it(
+        self, client, household
+    ):
+        response = client.post(
+            "/us/calculate",
+            json={"household": household},
+            headers=self.auth_headers,
+        )
+
+        assert response.status_code == 400
+        assert "apples" not in response.get_data(as_text=True)
+
+    def test__given_deeply_nested_values__returns_400(self, client):
+        value = "abc"
+        for _ in range(300):
+            value = [value]
+
+        response = client.post(
+            "/us/calculate",
+            json={"household": {"people": {"you": {"age": {"2026": value}}}}},
+            headers=self.auth_headers,
+        )
+
+        assert response.status_code == 400
+        assert json.loads(response.data)["message"] == (
+            "The household is nested too deeply."
+        )
+
     def test__given_removed_ai_analysis_endpoint__returns_404(self, client):
         response = client.post(
             "/us/ai-analysis",

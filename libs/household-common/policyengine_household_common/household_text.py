@@ -2,7 +2,8 @@
 
 The gateway routes a request to workers of more than one model version, so it
 checks only what holds for all of them: a household's text values are codes,
-names, dates and written numbers. Workers check each variable's own type.
+enum names, dates and written numbers, since every string variable the models
+define is a code. Workers check each variable's own type.
 """
 
 from __future__ import annotations
@@ -11,12 +12,29 @@ import json
 import re
 
 _LONGEST_TEXT_VALUE = 100
+# A list of values by period in a named entity is five levels deep.
+_DEEPEST_HOUSEHOLD = 20
 _TEXT_VALUE = re.compile(r"[\w .,+\-/:&]*")
 _MEMBERS_KEY = "members"
 
 
 class HouseholdTextError(ValueError):
     """A household text value is not in a format any variable takes."""
+
+
+def check_household_depth(household) -> None:
+    """Refuse a household nested deeper than any layout goes."""
+    level = [household]
+    for _ in range(_DEEPEST_HOUSEHOLD + 1):
+        level = [
+            item
+            for value in level
+            if isinstance(value, (dict, list))
+            for item in (value.values() if isinstance(value, dict) else value)
+        ]
+        if not level:
+            return
+    raise HouseholdTextError("The household is nested too deeply.")
 
 
 def check_household_text(body: bytes) -> None:
@@ -33,10 +51,13 @@ def check_household_text(body: bytes) -> None:
         payload = json.loads(body)
     except ValueError:
         return
+    except RecursionError:
+        raise HouseholdTextError("The request is nested too deeply.") from None
     if not isinstance(payload, dict):
         return
     household = payload.get("household")
     if isinstance(household, dict):
+        check_household_depth(household)
         _check_values(household, ("household",))
 
 

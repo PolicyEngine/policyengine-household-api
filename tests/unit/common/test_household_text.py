@@ -6,6 +6,7 @@ import pytest
 
 from policyengine_household_common.household_text import (
     HouseholdTextError,
+    check_household_depth,
     check_household_text,
 )
 
@@ -49,6 +50,27 @@ def test__other_text__is_refused(value):
 def test__every_household_shape__is_checked(household):
     with pytest.raises(HouseholdTextError):
         check_household_text(json.dumps({"household": household}).encode())
+
+
+def _nested(levels):
+    value = "abc"
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
+def test__household_depth__allows_every_layout_and_no_more():
+    check_household_depth({"age": _nested(19)})
+    for levels in (20, 1800):
+        with pytest.raises(HouseholdTextError, match="nested too deeply"):
+            check_household_depth({"age": _nested(levels)})
+
+
+@pytest.mark.parametrize("levels", [50, 500_000])
+def test__a_deeply_nested_body__is_refused(levels):
+    body = b'{"household": {"age": ' + b"[" * levels + b"]" * levels + b"}}"
+    with pytest.raises(HouseholdTextError, match="nested too deeply"):
+        check_household_text(body)
 
 
 @pytest.mark.parametrize(

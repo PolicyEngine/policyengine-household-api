@@ -1,8 +1,8 @@
 """Check that a household's number inputs are numbers.
 
 A number variable takes a JSON number, a boolean or null. It also takes text
-that is exactly one written number, such as ``"1200"`` or ``"-1.5e3"``. Any
-other text is an input error. Enum, string, date and boolean variables keep
+that is exactly one written number of at most 100 characters, the longest text
+the gateway passes on, such as ``"1200"`` or ``"-1.5e3"``. Any other text is an input error. Enum, string, date and boolean variables keep
 the text they are given.
 """
 
@@ -19,7 +19,7 @@ class NumberInputError(ValueError):
 _AXES_KEY = "axes"
 # The axis fields that hold text: a variable's name and a period.
 _AXIS_TEXT_FIELDS = frozenset({"name", "period"})
-_LONGEST_NUMBER_TEXT = 64
+_LONGEST_NUMBER_TEXT = 100
 _INTEGER_TEXT = re.compile(r"[+-]?[0-9]+")
 _NUMBER_TEXT = re.compile(
     r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"

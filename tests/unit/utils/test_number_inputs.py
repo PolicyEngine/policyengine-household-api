@@ -45,6 +45,7 @@ def us_system():
         (".5", 0.5),
         ("1e3", 1000.0),
         ("Infinity", math.inf),
+        ("12." + "0" * 97, 12.0),
     ],
 )
 def test__parse_number_text__reads_one_written_number(text, number):
@@ -54,7 +55,7 @@ def test__parse_number_text__reads_one_written_number(text, number):
 @pytest.mark.parametrize(
     "text",
     ["", " ", "abc", "12 apples", "1,200", "1_000", "nan", "1e999", "1\n"]
-    + ["1" * 65, "\u0661"],
+    + ["1" * 101, "\u0661"],
 )
 def test__parse_number_text__refuses_other_text(text):
     assert parse_number_text(text) is None
@@ -115,6 +116,22 @@ def test__calculate__gives_the_model_numbers(country_id, monkeypatch):
     with pytest.raises(NumberInputError):
         country.calculate({"people": {"you": {"age": {"2026": "abc"}}}})
     assert len(received) == 1
+
+
+def test__calculate__checks_an_annual_value_its_months_replace(monkeypatch):
+    country = COUNTRIES.get("us")
+    monkeypatch.setattr(
+        country, "_build_simulation", lambda *_: pytest.fail("not checked")
+    )
+    values = {f"2026-{month:02d}": 100 for month in range(1, 13)}
+    household = {
+        "spm_units": {
+            "unit": {"members": [], "snap": values | {"2026": "abc"}}
+        }
+    }
+
+    with pytest.raises(NumberInputError, match="spm_units/unit/snap/2026"):
+        country.calculate(household)
 
 
 @pytest.mark.parametrize("field", ["min", "max", "count", "index", "other"])
