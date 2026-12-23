@@ -31,6 +31,15 @@ COMPANION_PACKAGE_PINS: tuple[tuple[str, int, str], ...] = (
     ("us", 2, "spm-calculator==0.3.1"),
 )
 
+# policyengine-us 2.x accepts any later policyengine-core, so a channel that
+# keeps an older model would take the workspace lock's core, which follows the
+# frontier. Each release named here keeps the core it was locked with. Remove
+# an entry once no active channel runs its release.
+RELEASE_PACKAGE_PINS: dict[tuple[str, str], str] = {
+    ("us", "2.186.3"): "policyengine-core==3.40.0",
+    ("us", "2.230.2"): "policyengine-core==3.40.0",
+}
+
 # Parameter values resolve through per-instant projections that
 # policyengine-core builds lazily: the first request to touch a
 # never-seen instant pays an eagerly recursive build of the full
@@ -64,12 +73,18 @@ def companion_package_install_specs(
     package_versions: Mapping[str, str],
 ) -> list[str]:
     """Extra pins a channel's country package needs but does not declare."""
-    return [
+    specs = [
         spec
         for country, below_major, spec in COMPANION_PACKAGE_PINS
         if package_versions.get(country)
         and _major_version(package_versions[country]) < below_major
     ]
+    specs.extend(
+        RELEASE_PACKAGE_PINS[release]
+        for release in package_versions.items()
+        if release in RELEASE_PACKAGE_PINS
+    )
+    return specs
 
 
 def _major_version(version: str) -> int:

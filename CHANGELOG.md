@@ -1,3 +1,17 @@
+## [0.34.10] - 2026-12-23
+
+### Fixed
+
+- Accept household axes that carry fields the calculation doesn't read, such as `target`.
+
+
+## [0.34.9] - 2026-12-23
+
+### Fixed
+
+- Household calculations report a clear input error when a number input is given text that isn't a number.
+
+
 ## [0.34.8] - 2026-12-22
 
 ### Changed
