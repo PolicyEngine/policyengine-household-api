@@ -219,13 +219,13 @@ shows up in the response.
 
 ### Differences from API v1
 
-API v1 (`api.policyengine.org`) passes the household to the model with less
-checking, so the same request can behave differently there. The household API:
+The two APIs read period keys, yearly values and numbers by the same rules,
+except that API v1 (`api.policyengine.org`):
 
-- keeps one person's monthly values from changing another person's months;
-- applies a monthly level to its own month only, where API v1 can carry it
-  into later months;
-- adds the `warnings` about partial years.
+- doesn't warn about partial years;
+- takes the text `"Infinity"` and `"-Infinity"` as inputs without a warning;
+- takes `axes` only as a list of lists, with JSON numbers for `min`, `max`,
+  `count` and `index`.
 
 ## Development rules
 

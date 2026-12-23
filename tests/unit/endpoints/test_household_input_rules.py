@@ -167,6 +167,18 @@ class TestYearlyValuesOnMonthlyVariables:
             read=[(PREGNANCY_MONTH, ["2026-05", "2026-07"])],
         ) == [[5, 5]]
 
+    def test__variable_with_its_own_yearly_rule__keeps_that_rule(self, client):
+        variable = "sc_tanf_other_real_estate_equity_override"
+        owner = COUNTRIES["us"].tax_benefit_system.variables[variable].entity
+        [entity_id] = _household()[owner.plural]
+        override = (owner.plural, entity_id, variable)
+
+        assert _values(
+            client,
+            (override, {"2026": 1200}),
+            read=[(override, ["2026-01", "2026-12"])],
+        ) == [[1200.0, 1200.0]]
+
     def test__months_equal_to_the_year_in_decimal__are_accepted(self, client):
         months = {**dict.fromkeys(MONTHS, 0), "2026-01": 0.1, "2026-02": 0.2}
 
@@ -253,6 +265,11 @@ class TestRefusedInputs:
         )
 
         assert "households/unit/household_vehicles_owned/2026" in message
+
+    def test__list_for_a_number__returns_400(self, client):
+        message = _refusal(_post(client, _household((WAGES, {"2026": [1]}))))
+
+        assert "people/adult/employment_income/2026" in message
 
     def test__variable_on_another_entity__returns_400(self, client):
         misplaced = ("people", "adult", "snap_earned_income")
@@ -411,6 +428,7 @@ class TestScans:
             ([[_axis(count=None)]], "axes[0][0].count"),
             ([[_axis(count=2.5)]], "axes[0][0].count"),
             ([[_axis(), _axis(count=101)]], "axes[0][1].count"),
+            ([[_axis(), _axis(count="many")]], "axes[0][1].count"),
             ([_axis(min=None)], "axes[0].min"),
             ([_axis(max="Infinity")], "axes[0].max"),
             ([_axis(index=1)], "axes[0].index"),
@@ -441,6 +459,15 @@ class TestScans:
         [
             ([[_axis(count=True)]], "axes[0][0].count"),
             ([[_axis(period="2026-03")]], "axes[0][0].period"),
+            ([[_axis(count=1, max=None)]], "axes[0][0].max"),
+            (
+                [[_axis(), _axis(name="self_employment_income", count=None)]],
+                "axes[0][1].count",
+            ),
+            (
+                [[_axis(), _axis(name="self_employment_income", count=2.5)]],
+                "axes[0][1].count",
+            ),
             (
                 [[_axis(), _axis(name="self_employment_income", count=3)]],
                 "axes[0][1].count",

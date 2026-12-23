@@ -529,7 +529,7 @@ components:
         - type: object
           additionalProperties: true
     AxisEntry:
-      description: One dimension of the scan: an axis, or a list of axes that vary together and share a count and an entity type. Dimensions are crossed.
+      description: One dimension of the scan. It is an axis, or a list of axes that vary together and share a count and an entity type. Dimensions are crossed.
       oneOf:
         - $ref: "#/components/schemas/Axis"
         - type: array

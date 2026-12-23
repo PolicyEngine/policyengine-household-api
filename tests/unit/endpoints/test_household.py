@@ -633,9 +633,8 @@ class TestPolicyPeriodValidation:
         assert payload["status"] == "error"
         # startswith pins the endpoint's own validation call: if a
         # refactor drops it, the same error still arrives via
-        # calculate() but wrapped in an "Error calculating household
-        # under policy:" prefix, and this assertion catches the
-        # message-contract change.
+        # calculate() as a 500 with a general message, and this assertion
+        # catches the change.
         assert payload["message"].startswith("Invalid policy period key")
 
     def test__given_invalid_variable_and_malformed_policy__variable_error_wins(

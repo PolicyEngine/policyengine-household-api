@@ -29,6 +29,8 @@ class _Axis:
     location: str
     dimension: int
     fields: dict
+    # The axis whose count the whole dimension uses, None for that axis.
+    first: "_Axis | None" = None
 
 
 def is_scan(household: dict) -> bool:
@@ -55,7 +57,7 @@ def validate_axes(household: dict) -> None:
                 f"'{axis.location}.name' must be a non-empty string"
             )
         if axis.fields.get("count") is not None:
-            _read_count(axis)
+            _check_count_size(axis, _read_axis_number(axis, "count"))
 
 
 def validate_scan(household: dict, system) -> None:
@@ -68,9 +70,10 @@ def validate_scan(household: dict, system) -> None:
         return
     targets = set()
     for axis in _walk_axes(household["axes"]):
-        _read_count(axis)
         _read_bound(axis, "min")
-        _read_bound(axis, "max")
+        # A scan of one point is at min, so max isn't read.
+        if _read_count(axis.first or axis) > 1:
+            _read_bound(axis, "max")
         name = axis.fields["name"]
         variable = system.variables[name]
         entities = household.get(variable.entity.plural)
@@ -99,16 +102,16 @@ def detect_axis_refusals(
     if not is_scan(household):
         return []
     warnings = []
-    first_axes = {}
+    points = 1
     for axis in _walk_axes(household["axes"]):
-        first = first_axes.setdefault(axis.dimension, axis)
-        for field_name, problem in _axis_problems(axis, first, system):
+        if axis.first is None:
+            points *= _read_count(axis)
+        for field_name, problem in _axis_problems(axis, system):
             warnings.append(
                 FutureRefusalWarning(
                     f"'{axis.location}.{field_name}'", problem
                 )
             )
-    points = math.prod(_read_count(axis) for axis in first_axes.values())
     if points > MAX_SCAN_POINTS:
         warnings.append(
             FutureRefusalWarning(
@@ -119,12 +122,15 @@ def detect_axis_refusals(
     return warnings
 
 
-def _axis_problems(axis: _Axis, first: _Axis, system):
+def _axis_problems(axis: _Axis, system):
     """Yield what is wrong with an axis, beside the first of its dimension."""
+    first = axis.first or axis
     for field_name in ("count", "index", "min", "max"):
         if isinstance(axis.fields.get(field_name), bool):
             yield field_name, "must be a number, but it is true or false."
-    if _read_count(axis) != _read_count(first):
+    if _read_number(axis, "max") is None:
+        yield "max", "must be a finite number."
+    if _read_number(axis, "count") != _read_count(first):
         yield (
             "count",
             f"must equal '{first.location}.count', because the two vary "
@@ -159,9 +165,11 @@ def normalize_axes(axes: list) -> list[list[dict]]:
     for axis in _walk_axes(axes):
         fields = {
             **axis.fields,
-            "count": _read_count(axis),
+            "count": _read_count(axis.first or axis),
             "index": _read_index(axis),
         }
+        if fields["count"] == 1:
+            fields["max"] = fields["min"]
         period = _read_axis_period(axis)
         if period is None:
             fields.pop("period", None)
@@ -177,6 +185,7 @@ def _walk_axes(axes: list) -> list[_Axis]:
         if entry == []:
             raise ValueError(f"'axes[{dimension}]' must have an axis")
         location = f"axes[{dimension}]"
+        first = None
         for position, fields in enumerate(
             entry if isinstance(entry, list) else [entry]
         ):
@@ -184,15 +193,16 @@ def _walk_axes(axes: list) -> list[_Axis]:
                 raise ValueError(
                     f"'{location}' must be an object or list of objects"
                 )
-            walked.append(
-                _Axis(
-                    location=f"{location}[{position}]"
-                    if isinstance(entry, list)
-                    else location,
-                    dimension=dimension,
-                    fields=fields,
-                )
+            axis = _Axis(
+                location=f"{location}[{position}]"
+                if isinstance(entry, list)
+                else location,
+                dimension=dimension,
+                fields=fields,
+                first=first,
             )
+            first = first or axis
+            walked.append(axis)
     return walked
 
 
@@ -205,20 +215,31 @@ def _read_number(axis: _Axis, field_name: str):
     return None
 
 
-def _read_whole_number(axis: _Axis, field_name: str) -> int:
+def _read_axis_number(axis: _Axis, field_name: str):
     number = _read_number(axis, field_name)
-    if number is None or number != int(number):
+    if number is None:
+        raise ValueError(f"'{axis.location}.{field_name}' must be an integer")
+    return number
+
+
+def _read_whole_number(axis: _Axis, field_name: str) -> int:
+    number = _read_axis_number(axis, field_name)
+    if number != int(number):
         raise ValueError(f"'{axis.location}.{field_name}' must be an integer")
     return int(number)
 
 
-def _read_count(axis: _Axis) -> int:
-    count = _read_whole_number(axis, "count")
-    if not 1 <= count <= MAX_AXES_COUNT:
+def _check_count_size(axis: _Axis, count) -> None:
+    if not 1 <= int(count) <= MAX_AXES_COUNT:
         raise ValueError(
             f"'{axis.location}.count' must be between 1 and "
             f"{MAX_AXES_COUNT}; got {count}"
         )
+
+
+def _read_count(axis: _Axis) -> int:
+    count = _read_whole_number(axis, "count")
+    _check_count_size(axis, count)
     return count
 
 

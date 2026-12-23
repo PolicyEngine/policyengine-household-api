@@ -30,7 +30,7 @@ from policyengine_household_api.utils.number_inputs import read_number_inputs
 from policyengine_household_api.utils.period_inputs import (
     detect_future_refusals,
     detect_period_warnings,
-    validate_number_ranges,
+    validate_number_values,
     validate_period_budgets,
     validate_period_keys,
 )
@@ -184,7 +184,7 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
             read_number_inputs(household_json, country.tax_benefit_system)
         with segment(SegmentName.PERIOD_VALIDATION):
             validate_period_keys(household_json, country.tax_benefit_system)
-            validate_number_ranges(household_json, country.tax_benefit_system)
+            validate_number_values(household_json, country.tax_benefit_system)
             validate_scan(household_json, country.tax_benefit_system)
             validate_period_budgets(
                 household_json,

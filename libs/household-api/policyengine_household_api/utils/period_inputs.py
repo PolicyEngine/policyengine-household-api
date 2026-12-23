@@ -153,11 +153,18 @@ def _is_number_variable(variable) -> bool:
 
 def _is_shared_across_months(variable) -> bool:
     """Whether a yearly value is a total to share, not a value to copy."""
-    return (
-        _is_number_variable(variable)
-        and getattr(variable.set_input, "__name__", None)
-        != "set_input_dispatch_by_period"
+    rule = variable.set_input
+    return _is_number_variable(variable) and (
+        rule is None or rule.__name__ == "set_input_divide_by_period"
     )
+
+
+def _is_copied_to_months(variable) -> bool:
+    """Whether every month takes the yearly value itself."""
+    rule = variable.set_input
+    if rule is None:
+        return not _is_number_variable(variable)
+    return rule.__name__ == "set_input_dispatch_by_period"
 
 
 def _as_number(value):
@@ -200,21 +207,27 @@ def _can_store(variable, period) -> bool:
     return True
 
 
-def validate_number_ranges(household: dict, system) -> None:
-    """Raise ``ValueError`` for a number too large for an integer variable."""
+def validate_number_values(household: dict, system) -> None:
+    """Raise ``ValueError`` for a value a number variable cannot hold.
+
+    ``read_number_inputs`` has refused text that isn't a number. This refuses
+    lists and objects, and integers outside the model's range.
+    """
     for slot in walk_variable_slots(household, system):
-        if slot.variable.value_type is not int:
+        if not _is_number_variable(slot.variable):
             continue
         for key, _, value in slot.inputs():
             number = _as_number(value)
-            if number is None or (
+            location = f"`{slot.location}/{key}`"
+            if number is None:
+                raise ValueError(f"Value at {location} must be a number.")
+            if slot.variable.value_type is int and not (
                 _INTEGER_RANGE.min <= number <= _INTEGER_RANGE.max
             ):
-                continue
-            raise ValueError(
-                f"Value at `{slot.location}/{key}` must be between "
-                f"{_INTEGER_RANGE.min} and {_INTEGER_RANGE.max}."
-            )
+                raise ValueError(
+                    f"Value at {location} must be between "
+                    f"{_INTEGER_RANGE.min} and {_INTEGER_RANGE.max}."
+                )
 
 
 def validate_period_budgets(household: dict, system) -> None:
@@ -488,9 +501,10 @@ def normalize_period_keys(household: dict, system) -> dict:
     - A stock's yearly value, and any true/false, text or enum value, is
       copied to every month without its own.
 
-    A variable that a yearly axis scans keeps its yearly value: the axis
-    replaces it, and core shares or copies each scanned value. Output
-    requests stay as they were sent.
+    A variable with a rule of its own for yearly values keeps them for that
+    rule. So does one that a yearly axis scans: the axis replaces the value,
+    and core shares or copies each scanned one. Output requests stay as they
+    were sent.
     """
     normalized = copy.deepcopy(household)
     scanned = _variables_scanned_by_year(normalized)
@@ -502,6 +516,10 @@ def normalize_period_keys(household: dict, system) -> dict:
         if (
             slot.variable.definition_period == "month"
             and slot.variable_name not in scanned
+            and (
+                _is_shared_across_months(slot.variable)
+                or _is_copied_to_months(slot.variable)
+            )
         ):
             inputs = _spread_years(inputs, slot.variable)
         slot.period_map.clear()
