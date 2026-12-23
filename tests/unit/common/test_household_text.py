@@ -44,12 +44,23 @@ def test__other_text__is_refused(value):
         {"people": {"you": {"age": {"2026": ["abc?"]}}}},
         {"people": {"members": {"age": {"2026": "abc?"}}}},
         {"households": {"home": {"members": [{"age": "abc?"}]}}},
-        {"axes": [[{"name": "age", "min": "abc?", "max": 1, "count": 2}]]},
+    ]
+    + [
+        {"axes": [[{"name": "age", "min": 0, "max": 1} | {field: "abc?"}]]}
+        for field in ("name", "period", "min", "max", "count", "index")
     ],
 )
 def test__every_household_shape__is_checked(household):
     with pytest.raises(HouseholdTextError):
         check_household_text(json.dumps({"household": household}).encode())
+
+
+def test__an_axis_field_the_engine_does_not_read__is_left_alone():
+    axis = {"name": "age", "min": 0, "max": 1, "label": "Age ($)?"}
+    for axes in ([[axis]], [axis]):
+        check_household_text(
+            json.dumps({"household": {"axes": axes}}).encode()
+        )
 
 
 def _nested(levels):

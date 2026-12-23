@@ -19,6 +19,9 @@ class NumberInputError(ValueError):
 _AXES_KEY = "axes"
 # The axis fields that hold text: a variable's name and a period.
 _AXIS_TEXT_FIELDS = frozenset({"name", "period"})
+# The axis fields that hold numbers. policyengine-core reads no other field, so
+# any other is left as it was given.
+_AXIS_NUMBER_FIELDS = frozenset({"min", "max", "count", "index"})
 _LONGEST_NUMBER_TEXT = 100
 _INTEGER_TEXT = re.compile(r"[+-]?[0-9]+")
 _NUMBER_TEXT = re.compile(
@@ -51,7 +54,7 @@ def read_number_inputs(household: dict, system) -> dict:
     plural holding named records, an entity's singular holding one record, or
     else a variable. Text is refused under every name not known to take it,
     one the model lacks included, with a ``NumberInputError`` that says where
-    it is. So is text in an axis, other than its variable's name and its period.
+    it is. So is text in an axis's number fields that isn't a number.
     """
     roles = {
         entity.key: frozenset(
@@ -82,7 +85,7 @@ def read_number_inputs(household: dict, system) -> dict:
 
 
 def _read_axes(value, path):
-    """Read every text in the axes but each axis's variable name and period."""
+    """Read the text in each axis's number fields, leaving names and periods."""
     if isinstance(value, list):
         return [
             _read_axes(item, (*path, index))
@@ -91,11 +94,18 @@ def _read_axes(value, path):
     if isinstance(value, dict):
         return {
             field: item
-            if field in _AXIS_TEXT_FIELDS and isinstance(item, str)
+            if _keeps_axis_value(field, item)
             else _read_numbers(item, (*path, field))
             for field, item in value.items()
         }
     return _read_numbers(value, path)
+
+
+def _keeps_axis_value(field, item) -> bool:
+    """Whether an axis field keeps what it is given."""
+    if field in _AXIS_TEXT_FIELDS:
+        return isinstance(item, str)
+    return field not in _AXIS_NUMBER_FIELDS
 
 
 def _read_record(record, roles, system, path):
