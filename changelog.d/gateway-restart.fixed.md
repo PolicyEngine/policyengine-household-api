@@ -1,1 +1,1 @@
-Replace a gateway process when eight of its Modal calls are stuck, so hung calls can't use up its request slots, and end health checks of Modal that hang.
+Replace a gateway process when eight of its Modal calls have been stuck for about six and a half minutes, so the gateway recovers without a redeploy, and stop waiting for health checks of Modal that hang.

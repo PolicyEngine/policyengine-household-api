@@ -126,12 +126,15 @@ MODAL_EXECUTOR_MAX_WORKERS = 32
 MODAL_STUCK_CALL_LIMIT = 8
 # A call counts as stuck when it is still running this long after the gateway
 # gave up on it. Modal lets one call run for 300 seconds ("timeout" in
-# policyengine_household_modal/worker_app.py), so a slow but healthy call has
-# ended by then. Modal's limit leaves out the wait for a container to start.
-# The gateway's own request timeout (90 seconds by default) comes on top of
-# these 300 seconds and covers that wait, so a shorter request timeout leaves
-# less room for a slow start. If Modal's limit is raised above this number, a
-# test in test_worker_app.py fails.
+# policyengine_household_modal/worker_app.py), counted from when it starts
+# running. The wait for a container comes on top. The gateway's own request
+# timeout (90 seconds by default) leaves room for that wait, but a healthy
+# call that waits longer can still count as stuck until it ends. That is
+# accepted: a higher number would delay recovery in a real outage, and a
+# needless restart lets open requests finish while the other process serves.
+# If both processes restart at once, new requests can wait up to 95 seconds
+# plus the start of the new process. If Modal's limit is raised above this
+# number, a test in test_worker_app.py fails.
 MODAL_STUCK_SECONDS = 300
 # A channel on its backup holds back a restart while it still gets requests.
 # With none for this long, it is idle and no longer does.
