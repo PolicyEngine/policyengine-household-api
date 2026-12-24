@@ -1936,8 +1936,20 @@ def test_restart_goes_on_when_its_event_fails(restart_case, monkeypatch):
     monkeypatch.setattr(gateway, "record_event", fail_to_record)
     case.hang(8)
     case.clock[0] = 301
-    case.fail()
+    assert case.fail().status_code == 503
     assert case.restarts == [True]
+
+
+def test_restart_waits_for_a_backup_that_is_still_answering(restart_case):
+    case = restart_case
+    case.hang(8)
+    case.circuits.open("frontier")
+    case.clock[0] = 1000
+    replies = []
+    case.during_backup.append(lambda: replies.append(case.fail("current")))
+    assert case.fail("frontier").status_code == 200
+    assert [reply.status_code for reply in replies] == [503]
+    assert not case.restarts
 
 
 def test_restart_once_on_concurrent_saturation(restart_case):

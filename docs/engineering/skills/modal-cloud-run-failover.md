@@ -74,6 +74,8 @@ failure or full pool, unless a circuit is open and in use: the failing
 channel's, or another channel's that had a request in the last 300 seconds. A
 new process would send that channel's requests to Modal again. An idle channel
 does not count, because a circuit closes only when its channel gets requests.
+A fallback request counts when it starts and when it ends, so one that runs for
+more than 300 seconds looks idle until its answer arrives.
 While one channel uses its backup, another that keeps failing too slowly to
 open its own circuit waits for the restart.
 The event `gateway_process_restarting` has a `stuck_calls` count. It is logged
@@ -86,15 +88,19 @@ logs that the worker `exited with code 1`.
   A fallback worker's answer is cut off if it needs longer.
 - A request that was still waiting for a thread is not sent to Modal any more.
   It gets the usual 503 with `Retry-After` at once, or the fallback worker's
-  answer if its channel is using that. It is cut off only if no thread becomes
-  free during the drain.
+  answer if its channel is using that. It is cut off if no thread becomes free
+  during the drain, or if the fallback worker's answer isn't ready when the
+  drain ends.
+- An idle keep-alive connection can stretch the drain to the full 95 seconds,
+  even with no request left to finish.
 - The process ends when the drain is over, because `worker_exit` in
   `gunicorn_config.py` ends it. Without that, Python would wait for the stuck
   calls. It first waits up to 5 seconds if the Slack alert is still being
   sent. A 110-second timer is the last resort.
 - The other process serves alone until Gunicorn has started the replacement.
   Each process decides for itself, so both can restart at the same time. New
-  requests then wait for the first replacement: up to 95 seconds plus its start.
+  requests then wait for the first replacement: up to 95 seconds, plus up to 5
+  for a slow alert and its start.
 - From the eighth hang, budget 90 + 300 + 95 = 485 seconds to give up, count
   the calls as stuck and drain. Add the time to the next failed request, up to
   5 seconds for a slow alert, and the start of the new process. There is no
@@ -109,11 +115,16 @@ logs that the worker `exited with code 1`.
 
 Health probes and the canary work differently. The gateway stops waiting for
 each at its own timeout (5 seconds by default), so a hung one gives its probe
-slot back and an open circuit can still close. This ends only the local wait:
-a call that has reached Modal may go on running there. Do not put the same
-deadline on requests alone. Modal's client keeps using a connection that has
-gone silent, so later calls on it would hang too, and with no call left running
-the process would not be replaced.
+slot back and an open circuit can close once Modal answers again. This ends only
+the local wait: a call that has reached Modal may go on running there.
+
+Probes use the same Modal connection as requests. If that connection is dead,
+an open circuit stays open, and the process stays on the backup without a
+restart while the channel gets requests.
+
+Do not put a deadline like that on requests. Modal's client keeps using a
+connection that has gone silent, so later calls on it would hang too, and with
+no call left running the process would not be replaced.
 
 ## Deployment Workflow
 

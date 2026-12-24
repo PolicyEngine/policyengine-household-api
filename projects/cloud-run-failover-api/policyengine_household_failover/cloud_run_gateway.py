@@ -132,8 +132,8 @@ MODAL_STUCK_CALL_LIMIT = 8
 # call that waits longer can still count as stuck until it ends. That is
 # accepted: a higher number would delay recovery in a real outage, and a
 # needless restart lets open requests finish while the other process serves.
-# If both processes restart at once, new requests can wait up to 95 seconds
-# plus the start of the new process. If Modal's limit is raised above this
+# If both processes restart at once, new requests can wait up to 95 seconds,
+# plus a slow alert and the start of the new process. If Modal's limit is raised above this
 # number, a test in test_worker_app.py fails.
 MODAL_STUCK_SECONDS = 300
 # A channel on its backup holds back a restart while it still gets requests.
@@ -503,6 +503,8 @@ def _check_for_restart(
         _restarting = True
     try:
         _record_failover_event("gateway_process_restarting", stuck_calls=stuck)
+    except Exception:
+        LOGGER.warning("Failed to record the restart", exc_info=True)
     finally:
         restart()
 
