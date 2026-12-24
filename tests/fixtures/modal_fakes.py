@@ -39,6 +39,8 @@ class FakeWorkerDispatch:
     expected_environment_name: str | None = None
     cls_lookup_error: Exception | None = None
     function_lookup_error: Exception | None = None
+    # How long the class-based worker takes to turn out to be missing.
+    missing_class_after: float | None = None
     # The step that never returns: "spawn" or "get". ``remote`` does both.
     hang_at: str | None = None
     # How long a "remote" call takes.
@@ -71,7 +73,7 @@ def install_fake_modal(monkeypatch, worker: FakeWorkerDispatch) -> None:
         if worker.hang_at == step:
             await asyncio.Event().wait()
 
-    def _fake_method():
+    def _fake_method(is_class=False):
         def remote(payload=None):
             if worker.hang_at is not None:
                 # ``remote`` covers every step. A blocked thread can't be
@@ -81,6 +83,9 @@ def install_fake_modal(monkeypatch, worker: FakeWorkerDispatch) -> None:
             return worker.dispatch(payload, None)
 
         async def spawn(payload=None):
+            if is_class and worker.missing_class_after is not None:
+                await asyncio.sleep(worker.missing_class_after)
+                raise FakeModalNotFoundError("no HouseholdWorker class")
             await _hang_if("spawn")
 
             async def get(timeout=None):
@@ -94,7 +99,7 @@ def install_fake_modal(monkeypatch, worker: FakeWorkerDispatch) -> None:
         )
 
     class _FakeInstance:
-        handle_household_request = _fake_method()
+        handle_household_request = _fake_method(is_class=True)
 
     class _FakeCls:
         @staticmethod

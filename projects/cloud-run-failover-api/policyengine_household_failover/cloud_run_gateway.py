@@ -55,6 +55,7 @@ from policyengine_household_failover.slack_notifications import (
     ALERT_EVENTS as SLACK_ALERT_EVENTS,
 )
 from policyengine_household_failover.slack_notifications import (
+    finish_alerts,
     notify_failover_lifecycle_event,
 )
 from policyengine_household_common.observability.flask import (
@@ -138,6 +139,9 @@ BACKUP_IDLE_SECONDS = 300
 # The last resort. A restarting process normally ends with Gunicorn's drain,
 # which takes at most ``graceful_timeout`` in gunicorn_config.py.
 RESTART_EXIT_SECONDS = 110
+# How long an ending process waits for its Slack alert, which normally went
+# out during the drain.
+RESTART_ALERT_WAIT_SECONDS = 5
 MODAL_PROBE_EXECUTOR_MAX_WORKERS = 8
 
 # Real user requests to Modal run on this executor. Saturating it is a local
@@ -436,10 +440,14 @@ def _forget_call(future: concurrent.futures.Future) -> None:
 def _restart_process() -> None:
     # SIGTERM starts Gunicorn's drain. When the drain is over, Gunicorn calls
     # end_process_if_restarting. The timer is there in case it never does.
-    timer = threading.Timer(RESTART_EXIT_SECONDS, os._exit, args=(1,))
-    timer.daemon = True
-    timer.start()
-    os.kill(os.getpid(), signal.SIGTERM)
+    try:
+        timer = threading.Timer(RESTART_EXIT_SECONDS, os._exit, args=(1,))
+        timer.daemon = True
+        timer.start()
+    except Exception:
+        LOGGER.warning("Failed to start the restart timer", exc_info=True)
+    finally:
+        os.kill(os.getpid(), signal.SIGTERM)
 
 
 def end_process_if_restarting() -> None:
@@ -449,7 +457,10 @@ def end_process_if_restarting() -> None:
     ends. Until the process is gone, Gunicorn doesn't start its replacement.
     """
     if _restarting:
-        os._exit(1)
+        try:
+            finish_alerts(RESTART_ALERT_WAIT_SECONDS)
+        finally:
+            os._exit(1)
 
 
 def _stuck_calls() -> int:
@@ -487,8 +498,10 @@ def _check_for_restart(
         if stuck < MODAL_STUCK_CALL_LIMIT:
             return
         _restarting = True
-    record_event("gateway_process_restarting", stuck_calls=stuck)
-    restart()
+    try:
+        _record_failover_event("gateway_process_restarting", stuck_calls=stuck)
+    finally:
+        restart()
 
 
 def create_gateway_app(
@@ -945,18 +958,20 @@ def _route_to_backend(
         )
 
     if force_backend != "modal":
-        with segment(SegmentName.CIRCUIT_REFRESH, backend="modal"):
-            _refresh_modal_circuit(
-                resolved,
-                circuits=circuits,
-                policy=policy,
-                probe_modal=probe_modal,
-                probe_canary=probe_canary,
-                check_modal_status=check_modal_status,
-                warm_fallback=warm_fallback,
-                modal_probe_timeout_seconds=modal_probe_timeout_seconds,
-                modal_canary_timeout_seconds=modal_canary_timeout_seconds,
-            )
+        # A restarting process won't call Modal again, so it needs no probe.
+        if not _restarting:
+            with segment(SegmentName.CIRCUIT_REFRESH, backend="modal"):
+                _refresh_modal_circuit(
+                    resolved,
+                    circuits=circuits,
+                    policy=policy,
+                    probe_modal=probe_modal,
+                    probe_canary=probe_canary,
+                    check_modal_status=check_modal_status,
+                    warm_fallback=warm_fallback,
+                    modal_probe_timeout_seconds=modal_probe_timeout_seconds,
+                    modal_canary_timeout_seconds=modal_canary_timeout_seconds,
+                )
         if circuits.is_open(resolved.channel):
             _record_failover_event(
                 "fallback_selected",
@@ -969,6 +984,10 @@ def _route_to_backend(
                 circuits=circuits,
                 call_fallback=call_fallback,
             )
+
+    if _restarting:
+        # The drain could cut a new Modal call off before it answers.
+        return _backend_unavailable_response(resolved), "none"
 
     try:
         with segment(SegmentName.MODAL_REQUEST, backend="modal"):

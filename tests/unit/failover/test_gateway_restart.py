@@ -16,9 +16,18 @@ import pytest
 
 from policyengine_household_failover import cloud_run_gateway as gateway
 from policyengine_household_failover import gunicorn_config
+from policyengine_household_failover import slack_notifications
 
 
 START_SCRIPT = Path(__file__).parents[3] / "gcp/cloud_run/gateway_start.sh"
+
+
+@pytest.fixture(autouse=True)
+def alert_pool(monkeypatch):
+    """An ending process shuts its alert pool down, so use a spare one."""
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        monkeypatch.setattr(slack_notifications, "_EXECUTOR", pool)
+        yield pool
 
 
 def start_script_config(tmp_path):
@@ -60,6 +69,7 @@ def test_worker_exit_ends_only_a_restarting_process(
 def test_drain_outlasts_a_modal_call_and_last_resort_outlasts_the_drain():
     assert (
         gateway.RESTART_EXIT_SECONDS
+        > gunicorn_config.graceful_timeout + gateway.RESTART_ALERT_WAIT_SECONDS
         > gunicorn_config.graceful_timeout
         > gateway.MODAL_REQUEST_TIMEOUT_SECONDS
     )
@@ -75,6 +85,35 @@ def test_restart_has_a_last_resort(monkeypatch):
     gateway._restart_process()
     assert sent == [(os.getpid(), signal.SIGTERM)]
     assert ended.wait(5)
+
+
+def test_restart_stops_even_without_its_timer(monkeypatch):
+    sent = []
+
+    def no_timer(*args, **kwargs):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading, "Timer", no_timer)
+    monkeypatch.setattr(os, "kill", lambda *args: sent.append(args))
+    gateway._restart_process()
+    assert sent == [(os.getpid(), signal.SIGTERM)]
+
+
+@pytest.mark.parametrize("wait,expected", [(5, [True]), (0.05, [False])])
+def test_ending_process_waits_briefly_for_its_alert(
+    monkeypatch, alert_pool, wait, expected
+):
+    release = threading.Event()
+    exits = []
+    monkeypatch.setattr(gateway, "_restarting", True)
+    monkeypatch.setattr(gateway, "RESTART_ALERT_WAIT_SECONDS", wait)
+    alert = alert_pool.submit(release.wait, 10)
+    monkeypatch.setattr(os, "_exit", lambda code: exits.append(alert.done()))
+    if expected == [True]:
+        threading.Timer(0.2, release.set).start()
+    gateway.end_process_if_restarting()
+    release.set()
+    assert exits == expected
 
 
 def make_app():

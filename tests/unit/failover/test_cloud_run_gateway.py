@@ -1642,6 +1642,7 @@ def restart_case(monkeypatch, request):
     futures = []
     during_call = []
     during_backup = []
+    probes = []
     circuits = CircuitRegistry()
 
     def record(event, **fields):
@@ -1687,8 +1688,8 @@ def restart_case(monkeypatch, request):
         manifest_loader=_manifest,
         modal_request=fail,
         fallback_request=backup,
-        modal_health_probe=lambda name: None,
-        modal_canary_probe=lambda: None,
+        modal_health_probe=lambda name: probes.append(name),
+        modal_canary_probe=lambda: probes.append("canary"),
         modal_status_checker=lambda: {},
         circuit_registry=circuits,
         circuit_policy=ModalCircuitPolicy(
@@ -1704,6 +1705,7 @@ def restart_case(monkeypatch, request):
                 "/us/calculate", json={"version": channel}
             ),
             circuits=circuits,
+            probes=probes,
             futures=futures,
             during_call=during_call,
             during_backup=during_backup,
@@ -1866,6 +1868,76 @@ def test_restart_recounts_calls_that_end_during_the_count(
     assert not case.restarts
     assert case.events == []
     assert len(gateway._timed_out) == 8 - ending
+
+
+def test_restart_does_not_count_a_late_call_that_finishes(restart_case):
+    """Modal's 300 seconds leave out the wait for a container, so a healthy
+    call can last longer than 390 seconds. It counts only until it ends."""
+    case = restart_case
+    case.hang(8)
+    # Given up on after 90 seconds, then 301 more.
+    case.clock[0] = 301
+    with gateway._restart_lock:
+        assert gateway._stuck_calls() == 8
+    case.futures[0].set_result(None)
+    assert case.fail().status_code == 503
+    assert not case.restarts
+
+
+@pytest.mark.parametrize("force", ["", "modal"])
+@pytest.mark.parametrize("on_backup", [False, True])
+def test_restarting_process_sends_nothing_new_to_modal(
+    restart_case, monkeypatch, force, on_backup
+):
+    case = restart_case
+    monkeypatch.setenv("HOUSEHOLD_FAILOVER_FORCE_BACKEND", force)
+    monkeypatch.setattr(gateway, "_restarting", True)
+    case.during_call.append(lambda: pytest.fail("Modal was called"))
+    if on_backup:
+        case.circuits.open("current")
+    # Past the minimum open time, when a probe would be due.
+    case.clock[0] = 3601
+    response = case.fail()
+    if on_backup and not force:
+        assert response.status_code == 200
+        assert response.headers["X-PolicyEngine-Backend"] == "cloud_run"
+    else:
+        assert response.status_code == 503
+        assert response.headers["Retry-After"] == "10"
+        assert response.json["code"] == "backend_unavailable"
+    assert case.probes == []
+
+
+def test_restart_sends_an_alert(restart_case, monkeypatch):
+    case = restart_case
+    alerts = []
+    monkeypatch.setattr(
+        gateway,
+        "notify_failover_lifecycle_event",
+        lambda event, **fields: alerts.append(
+            (event, fields, case.restarts[:])
+        ),
+    )
+    case.hang(8)
+    case.clock[0] = 301
+    case.fail()
+    # Handed over before the process starts to stop.
+    assert alerts == [("gateway_process_restarting", {"stuck_calls": 8}, [])]
+    assert case.restarts == [True]
+
+
+def test_restart_goes_on_when_its_event_fails(restart_case, monkeypatch):
+    case = restart_case
+
+    def fail_to_record(event, **fields):
+        if event == "gateway_process_restarting":
+            raise RuntimeError("made-up logging error")
+
+    monkeypatch.setattr(gateway, "record_event", fail_to_record)
+    case.hang(8)
+    case.clock[0] = 301
+    case.fail()
+    assert case.restarts == [True]
 
 
 def test_restart_once_on_concurrent_saturation(restart_case):
