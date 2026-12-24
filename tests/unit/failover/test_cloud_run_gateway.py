@@ -1630,7 +1630,7 @@ def _install_fake_modal(
 
 
 @pytest.fixture
-def restart_case(monkeypatch):
+def restart_case(monkeypatch, request):
     clock = [0.0]
     monkeypatch.setattr(
         gateway, "time", types.SimpleNamespace(monotonic=lambda: clock[0])
@@ -1641,6 +1641,7 @@ def restart_case(monkeypatch):
     restarts = []
     futures = []
     during_call = []
+    during_backup = []
     circuits = CircuitRegistry()
 
     def record(event, **fields):
@@ -1651,6 +1652,11 @@ def restart_case(monkeypatch):
         for action in during_call:
             action()
         raise ModalBackendUnavailable()
+
+    def backup(*args):
+        for action in during_backup:
+            action()
+        return Response(status=200)
 
     def hang(count, *, probe=False, race=False):
         def submit(*args):
@@ -1680,12 +1686,14 @@ def restart_case(monkeypatch):
     app = create_gateway_app(
         manifest_loader=_manifest,
         modal_request=fail,
-        fallback_request=lambda *args: Response(status=200),
+        fallback_request=backup,
         modal_health_probe=lambda name: None,
         modal_canary_probe=lambda: None,
         modal_status_checker=lambda: {},
         circuit_registry=circuits,
-        circuit_policy=ModalCircuitPolicy(min_open_seconds=3600),
+        circuit_policy=ModalCircuitPolicy(
+            min_open_seconds=getattr(request, "param", 3600)
+        ),
         restart_process=lambda: restarts.append(True),
     )
     try:
@@ -1698,6 +1706,7 @@ def restart_case(monkeypatch):
             circuits=circuits,
             futures=futures,
             during_call=during_call,
+            during_backup=during_backup,
             events=events,
             restarts=restarts,
         )
@@ -1792,6 +1801,71 @@ def test_restart_waits_for_other_channel_only_while_in_use(
     case.clock[0] = 1000
     assert case.fail(failing).status_code == 503
     assert len(case.restarts) == int(expected)
+
+
+@pytest.mark.parametrize(
+    "restart_case,asked,answered,checked,expected",
+    [
+        # Inside the default minimum open time, when no probe runs.
+        (60, 59, 59, 301, False),
+        # A configured minimum above the idle limit: still no probe.
+        (3600, 701, 701, 1000, False),
+        (3600, 700, 700, 1000, True),
+        # A slow answer counts from its end.
+        (3600, 690, 758, 1000, False),
+    ],
+    indirect=["restart_case"],
+)
+def test_restart_waits_for_a_backup_that_answered_recently(
+    restart_case, asked, answered, checked, expected
+):
+    case = restart_case
+    case.hang(8)
+    case.circuits.open("frontier")
+    case.clock[0] = asked
+    case.during_backup.append(lambda: case.clock.__setitem__(0, answered))
+    assert case.fail("frontier").status_code == 200
+    assert case.circuits.state("frontier").last_probe_at == 0
+    case.clock[0] = checked
+    assert case.fail("current").status_code == 503
+    assert len(case.restarts) == int(expected)
+
+
+@pytest.mark.parametrize("ending", [1, 8])
+def test_restart_recounts_calls_that_end_during_the_count(
+    restart_case, ending
+):
+    """The first call ends while the last is checked, or all end right
+    after the first count."""
+    case = restart_case
+    case.hang(8)
+    case.clock[0] = 301
+    last = case.futures[-1]
+    still_running = last.running
+    threads = []
+
+    def running():
+        result = still_running()
+        if not threads:
+            for future in case.futures[:ending]:
+                # Its callback waits for the lock that the count holds.
+                thread = threading.Thread(
+                    target=future.set_result, args=(None,)
+                )
+                threads.append(thread)
+                thread.start()
+                while not future.done():
+                    pass
+        return result
+
+    last.running = running
+    assert case.fail().status_code == 503
+    for thread in threads:
+        thread.join(timeout=5)
+    assert len(threads) == ending
+    assert not case.restarts
+    assert case.events == []
+    assert len(gateway._timed_out) == 8 - ending
 
 
 def test_restart_once_on_concurrent_saturation(restart_case):

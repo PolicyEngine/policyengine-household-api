@@ -184,6 +184,7 @@ class ChannelCircuit:
     is_open: bool = False
     opened_at: float = 0.0
     last_probe_at: float = 0.0
+    last_backup_at: float = 0.0
     last_modal_status_check_at: float = 0.0
     recovery_successes: int = 0
 
@@ -226,18 +227,20 @@ class CircuitRegistry:
 
     def backup_in_use(self, channel: str) -> bool:
         """Whether ``channel``, or any channel with recent requests, is on its
-        backup. An open circuit is probed only when a request comes in, so
-        its last probe shows when it was last used. That holds while the
-        minimum open time (60 seconds by default) is below
-        ``BACKUP_IDLE_SECONDS``, because no probe runs before it is over."""
+        backup. A probe counts as a request, because an open circuit is
+        probed only when one comes in."""
         with self._lock:
             now = self._time()
             return self._circuits[channel].is_open or any(
                 c.is_open
-                and now - max(c.opened_at, c.last_probe_at)
+                and now - max(c.opened_at, c.last_probe_at, c.last_backup_at)
                 < BACKUP_IDLE_SECONDS
                 for c in self._circuits.values()
             )
+
+    def record_backup_use(self, channel: str) -> None:
+        with self._lock:
+            self._circuits[channel].last_backup_at = self._time()
 
     def should_probe(self, channel: str) -> bool:
         circuit = self.state(channel)
@@ -449,6 +452,14 @@ def end_process_if_restarting() -> None:
         os._exit(1)
 
 
+def _stuck_calls() -> int:
+    """Count this process's stuck calls. Hold ``_restart_lock``."""
+    cutoff = time.monotonic() - MODAL_STUCK_SECONDS
+    return sum(
+        at < cutoff and future.running() for future, at in _timed_out.items()
+    )
+
+
 def _check_for_restart(
     circuits: CircuitRegistry, channel: str, restart: Callable[[], None]
 ) -> None:
@@ -468,11 +479,11 @@ def _check_for_restart(
     with _restart_lock:
         if _restarting or circuits.backup_in_use(channel):
             return
-        cutoff = time.monotonic() - MODAL_STUCK_SECONDS
-        stuck = sum(
-            at < cutoff and future.running()
-            for future, at in _timed_out.items()
-        )
+        if _stuck_calls() < MODAL_STUCK_CALL_LIMIT:
+            return
+        # Calls can end while they are being counted. Every call in this
+        # second count was still running when the first one was over.
+        stuck = _stuck_calls()
         if stuck < MODAL_STUCK_CALL_LIMIT:
             return
         _restarting = True
@@ -929,6 +940,7 @@ def _route_to_backend(
         return _route_to_fallback_or_503(
             resolved,
             payload,
+            circuits=circuits,
             call_fallback=call_fallback,
         )
 
@@ -954,6 +966,7 @@ def _route_to_backend(
             return _route_to_fallback_or_503(
                 resolved,
                 payload,
+                circuits=circuits,
                 call_fallback=call_fallback,
             )
 
@@ -1006,6 +1019,7 @@ def _route_to_backend(
                 return _route_to_fallback_or_503(
                     resolved,
                     payload,
+                    circuits=circuits,
                     call_fallback=call_fallback,
                 )
     _check_for_restart(circuits, resolved.channel, restart_process)
@@ -1114,10 +1128,13 @@ def _route_to_fallback_or_503(
     resolved: ResolvedFailoverChannel,
     payload: WorkerRequest,
     *,
+    circuits: CircuitRegistry,
     call_fallback: Callable[
         [ResolvedFailoverChannel, WorkerRequest], Response
     ],
 ) -> tuple[Response, str]:
+    # Recorded at both ends, because an answer can take minutes.
+    circuits.record_backup_use(resolved.channel)
     try:
         with segment(SegmentName.CLOUD_RUN_REQUEST, backend="cloud_run"):
             return call_fallback(resolved, payload), "cloud_run"
@@ -1128,6 +1145,8 @@ def _route_to_fallback_or_503(
             channel=resolved.channel,
         )
         return _backend_unavailable_response(resolved), "none"
+    finally:
+        circuits.record_backup_use(resolved.channel)
 
 
 def _record_failover_event(event: str, **fields: Any) -> None:
