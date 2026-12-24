@@ -27,6 +27,7 @@ ALERT_EVENTS = frozenset(
         "fallback_selected",
         "backend_unavailable",
         "modal_circuit_recovered",
+        "gateway_process_restarting",
     }
 )
 
@@ -35,6 +36,7 @@ EVENT_TITLES = {
     "fallback_selected": "Cloud Run fallback selected",
     "backend_unavailable": "No healthy household API backend available",
     "modal_circuit_recovered": "Modal circuit recovered",
+    "gateway_process_restarting": "Gateway process restarting",
 }
 
 _EXECUTOR = concurrent.futures.ThreadPoolExecutor(
@@ -171,6 +173,14 @@ def notify_failover_lifecycle_event(event: str, **fields: Any) -> bool:
     return _DEFAULT_NOTIFIER.notify(event, **fields)
 
 
+def finish_alerts(timeout_seconds: float) -> None:
+    """Wait briefly for alerts still being sent. Only for a process that is
+    about to end: later alerts are refused."""
+    waiter = threading.Thread(target=_EXECUTOR.shutdown, daemon=True)
+    waiter.start()
+    waiter.join(timeout_seconds)
+
+
 def _build_payload(event: str, fields: dict[str, Any]) -> dict[str, Any]:
     title = EVENT_TITLES.get(event, event)
     environment = fields.get("environment") or _environment()
@@ -185,6 +195,7 @@ def _build_payload(event: str, fields: dict[str, Any]) -> dict[str, Any]:
         ("Reason", fields.get("reason")),
         ("Backend", backend),
         ("Source", fields.get("source")),
+        ("Stuck calls", fields.get("stuck_calls")),
         ("Cloud Run service", os.getenv("K_SERVICE")),
         ("Cloud Run revision", os.getenv("K_REVISION")),
         ("Created at", datetime.now(UTC).isoformat()),

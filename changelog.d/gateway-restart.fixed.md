@@ -1,0 +1,1 @@
+Replace a gateway process when eight of its Modal calls have been stuck for about six and a half minutes, so the gateway recovers without a redeploy unless a channel is using its backup, and stop waiting for health checks of Modal that hang.
