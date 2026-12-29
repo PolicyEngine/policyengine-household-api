@@ -2646,7 +2646,7 @@ requires-dist = [
     { name = "policyengine-ng", specifier = "==0.5.1" },
     { name = "policyengine-observability", extras = ["flask", "google"], specifier = ">=1.4.0,<2" },
     { name = "policyengine-uk", specifier = "==2.88.18" },
-    { name = "policyengine-us", specifier = "==2.239.23" },
+    { name = "policyengine-us", specifier = "==2.276.19" },
     { name = "pydantic" },
     { name = "pyjwt", specifier = ">=2.13.0" },
     { name = "python-dotenv" },
@@ -2808,7 +2808,7 @@ wheels = [
 
 [[package]]
 name = "policyengine-us"
-version = "2.239.23"
+version = "2.276.19"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "microdf-python" },
@@ -2818,9 +2818,9 @@ dependencies = [
     { name = "tables" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5e/a1/aa26bd075e8c17b5e7f0f89dc90adda77eb2328d1294c2e1d940db001d1d/policyengine_us-2.239.23.tar.gz", hash = "sha256:caa31a64b32a7fb7e3f701110e5558f84b9a15e4059524f34cb3398213dd8610", size = 9335873, upload-time = "2026-12-21T12:32:05.729Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/89/03/bb962be6d5b8917f3f5260c845df6c49e0a27f4b91dca798f9758514d98e/policyengine_us-2.276.19.tar.gz", hash = "sha256:2c24f0f73d6d3cf9ea3ef4886b91665f2ea0280d3c16a60a47fe3b117d0f1b4f", size = 9800354, upload-time = "2026-12-25T12:31:05.512Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/51/8c/ff3c1fb87c3a87a65d42cb9d5bf4e31cd4b3a16f130a02d770a7775e7880/policyengine_us-2.239.23-py3-none-any.whl", hash = "sha256:9fbb7bba1b9da3009cf668bb2bf75870369a546a03e992174e4ab1324c5cde50", size = 19539073, upload-time = "2026-12-21T12:32:02.756Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/25/ea96dbf31a99591182a3b22503eac92a2ca12b552ba55765860bfda9780c/policyengine_us-2.276.19-py3-none-any.whl", hash = "sha256:be12bebf15b9c7d0977f8bbb6f4e5b81ad803d6909e09f438c4386086a49abdd", size = 20343436, upload-time = "2026-12-25T12:31:02.291Z" },
 ]
 
 [[package]]
