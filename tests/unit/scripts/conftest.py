@@ -31,6 +31,8 @@ def weekly_project(tmp_path, monkeypatch):
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "github-output"))
+    monkeypatch.setenv("RUN_URL", "https://github.example/runs/1")
+    monkeypatch.delenv("COUNTRIES", raising=False)
     return pyproject
 
 
@@ -39,6 +41,12 @@ def pypi_metadata():
     return {
         "https://pypi.org/pypi/policyengine-us/2.17.2/json": {
             "info": {"requires_dist": ["policyengine-core>=3.32.8"]}
+        },
+        "https://pypi.org/pypi/policyengine-uk/2.88.18/json": {
+            "info": {"requires_dist": ["policyengine-core>=3.30.1"]}
+        },
+        "https://pypi.org/pypi/policyengine-uk/3.29.3/json": {
+            "info": {"requires_dist": ["policyengine-core>=3.32.10"]}
         },
         "https://pypi.org/pypi/policyengine-core/json": {
             "releases": {
@@ -60,3 +68,36 @@ def mock_pypi(check_updates, pypi_metadata, monkeypatch):
     mock = Mock(side_effect=get_response)
     monkeypatch.setattr(check_updates.requests, "get", mock)
     return mock
+
+
+@pytest.fixture
+def latest_versions(check_updates, monkeypatch):
+    """Set the newest releases that the updater finds on PyPI."""
+
+    def set_versions(**versions):
+        monkeypatch.setattr(
+            check_updates,
+            "get_latest_versions",
+            lambda packages: {
+                package: versions[package] for package in packages
+            },
+        )
+
+    return set_versions
+
+
+@pytest.fixture
+def changelogs(check_updates, monkeypatch):
+    texts = {
+        "policyengine_us": (
+            "## [2.17.2] - 2026-10-01\n\n### Fixed\n\n- US fix.\n\n"
+            "## [2.9.0] - 2026-09-01\n\n### Added\n\n- Old US entry.\n"
+        ),
+        "policyengine_uk": (
+            "## [3.29.3] - 2026-12-28\n\n### Removed\n\n"
+            "- UK removal.\n  Use the new name.\n\n"
+            "## [2.88.18] - 2026-05-18\n\n### Added\n\n- Old UK entry.\n"
+        ),
+    }
+    monkeypatch.setattr(check_updates, "fetch_changelog", texts.__getitem__)
+    return texts

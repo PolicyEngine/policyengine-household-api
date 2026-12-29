@@ -47,6 +47,32 @@ apps in the retired history are stopped after the manifest is updated. Use
 `cleanup_target: none` only when the user explicitly asks to preserve retired
 worker apps after release.
 
+## Weekly country package update
+
+`.github/workflows/weekly-update.yaml` runs every Tuesday at 22:00 UTC and
+opens one pull request, from `bot/weekly-country-update`, that updates
+`policyengine_us` and `policyengine_uk` together. Both packages share one
+`policyengine-core` pin. `.github/scripts/check_updates.py` raises that pin
+only when a new country version needs it, to the lowest stable release that
+both countries accept, and stops the run if there is none.
+
+The script also writes the `modal_release` block:
+
+- An update that includes the US uses the weekly release shape above.
+- A UK-only update uses `promote_existing_frontier: false`. It replaces the
+  app on `frontier` and leaves `current` alone, so the US version on `current`
+  doesn't change between weekly US updates.
+
+To update one country, run the workflow manually and set `countries` to `us`
+or `uk`. The run starts again from `main` and replaces the content of the open
+weekly pull request, so use it when one country's new version fails the
+checks.
+
+Each run attaches a `change-lists` file with `us.md` and `uk.md`, one for each
+updated country, holding every changelog entry between the two versions. The
+pull request shows the number of entries, the breaking changes and the
+removals.
+
 ## Worker resource profiles
 
 Production Modal workers use resource profiles based on the channel they
@@ -140,9 +166,9 @@ images after the fact, and must not control Modal deployments (see
 to the `staging` environment, deploys the Cloud Run HTTP service and fallback
 workers, then runs the deployed integration-test matrix through Cloud Run for
 both `current` and `frontier`. Each channel is tested by channel name and by the
-exact US package version from `/versions/us`. After staging succeeds, the same
-release configuration is deployed to the `main` Modal environment and the
-production Cloud Run services are refreshed.
+exact US or UK package version from `/versions/us` or `/versions/uk`. After
+staging succeeds, the same release configuration is deployed to the `main`
+Modal environment and the production Cloud Run services are refreshed.
 
 Jobs that access Google Cloud authenticate with a GitHub OIDC token through
 the project's Workload Identity Federation provider, then impersonate the
