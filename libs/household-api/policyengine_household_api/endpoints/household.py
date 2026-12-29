@@ -1,16 +1,18 @@
 import json
 import logging
+from uuid import uuid4
+
 from flask import Response, request
 from policyengine_observability import record_error
 from policyengine_observability import segment
 from policyengine_observability import set_attribute
 from pydantic import ValidationError
+from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 from policyengine_household_api.country import (
     COUNTRIES,
-    detect_period_warnings,
-    validate_period_budgets,
-    validate_period_keys,
+    InvalidCalculationInputError,
     validate_policy_periods,
+    write_number,
 )
 from policyengine_household_common.models.household import (
     HouseholdModelGeneric,
@@ -25,17 +27,22 @@ from policyengine_household_common.household_text import (
     check_household_depth,
 )
 from policyengine_household_api.utils.number_inputs import read_number_inputs
+from policyengine_household_api.utils.period_inputs import (
+    detect_future_refusals,
+    detect_period_warnings,
+    validate_number_values,
+    validate_period_budgets,
+    validate_period_keys,
+)
+from policyengine_household_api.utils.scan_axes import (
+    detect_axis_refusals,
+    validate_axes,
+    validate_scan,
+)
 from policyengine_household_api.utils.variable_validation import (
     validate_household_variables,
 )
 from policyengine_household_api.utils.validate_country import validate_country
-
-
-# Limits for reform-style "axes" scans. Axes multiply the computation
-# cost by count_0 * count_1 * ... for each entry, so uncapped axes can
-# be used to DoS the compute pool. Keep these conservative.
-MAX_AXES_ENTRIES = 10
-MAX_AXES_COUNT = 100
 
 
 # Per-country household schemas used to validate inbound /calculate
@@ -75,63 +82,30 @@ def _validate_household_payload(country_id: str, household_json: dict) -> None:
         raise ValueError(f"Invalid household payload: {problems}") from None
 
 
-def _validate_axes(household_json: dict) -> None:
-    """Validate the optional `axes` field's shape and size."""
-    axes = household_json.get("axes")
-    if axes is None:
-        return
-
-    if not isinstance(axes, list):
-        raise ValueError("'axes' must be a list")
-
-    if len(axes) > MAX_AXES_ENTRIES:
+def _read_request() -> dict:
+    """Return the request's JSON object, or raise ``ValueError``."""
+    if not request.is_json:
         raise ValueError(
-            f"'axes' may contain at most {MAX_AXES_ENTRIES} entries; "
-            f"got {len(axes)}"
+            "Send the request body as JSON, with the content type "
+            "application/json."
         )
-
-    for i, entry in enumerate(axes):
-        for axis in _axes_entry_specs(entry, i):
-            _validate_axis_name(axis, i)
-            _validate_axis_count(axis, i)
-
-
-def _axes_entry_specs(entry, index: int) -> list[dict]:
-    # Each entry may itself be a list of axis specifications, which
-    # supports nested/crossed scans in policyengine-core.
-    axes = entry if isinstance(entry, list) else [entry]
-    for axis in axes:
-        if not isinstance(axis, dict):
-            raise ValueError(
-                f"'axes[{index}]' must be an object or list of objects"
-            )
-    return axes
-
-
-def _validate_axis_count(axis: dict, index: int) -> None:
-    count = axis.get("count")
-    if count is None:
-        return
-
-    count_int = _parse_axis_count(count, index)
-    if count_int < 1 or count_int > MAX_AXES_COUNT:
-        raise ValueError(
-            f"'axes[{index}].count' must be between 1 and "
-            f"{MAX_AXES_COUNT}; got {count_int}"
-        )
-
-
-def _validate_axis_name(axis: dict, index: int) -> None:
-    name = axis.get("name")
-    if not isinstance(name, str) or name == "":
-        raise ValueError(f"'axes[{index}].name' must be a non-empty string")
-
-
-def _parse_axis_count(count, index: int) -> int:
     try:
-        return int(count)
-    except (TypeError, ValueError):
-        raise ValueError(f"'axes[{index}].count' must be an integer")
+        payload = request.get_json()
+    except RequestEntityTooLarge:
+        raise
+    except BadRequest:
+        raise ValueError("The request body is not valid JSON.") from None
+    if payload is not None and not isinstance(payload, dict):
+        raise ValueError("The request body must be a JSON object.")
+    return payload or {}
+
+
+def _refuse(error: ValueError) -> Response:
+    record_error(error, handled=True, status_code=400, include_stack=False)
+    return _json_response(
+        {"status": "error", "message": str(error)},
+        status=400,
+    )
 
 
 @validate_country
@@ -147,10 +121,13 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
 
     set_attribute("country_id", country_id)
 
-    with segment(SegmentName.REQUEST_PARSE):
-        payload = request.json or {}
-        household_json = payload.get("household", {})
-        policy_json = payload.get("policy", {})
+    try:
+        with segment(SegmentName.REQUEST_PARSE):
+            payload = _read_request()
+    except ValueError as e:
+        return _refuse(e)
+    household_json = payload.get("household", {})
+    policy_json = payload.get("policy", {})
 
     country = COUNTRIES.get(country_id)
     set_attribute(
@@ -162,13 +139,9 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
     try:
         with segment(SegmentName.PAYLOAD_VALIDATION):
             _validate_household_payload(country_id, household_json)
-            _validate_axes(household_json)
+            validate_axes(household_json)
     except ValueError as e:
-        record_error(e, handled=True, status_code=400, include_stack=False)
-        return _json_response(
-            {"status": "error", "message": str(e)},
-            status=400,
-        )
+        return _refuse(e)
 
     with segment(SegmentName.VARIABLE_VALIDATION):
         variable_errors = validate_household_variables(
@@ -211,26 +184,28 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
             read_number_inputs(household_json, country.tax_benefit_system)
         with segment(SegmentName.PERIOD_VALIDATION):
             validate_period_keys(household_json, country.tax_benefit_system)
+            validate_number_values(household_json, country.tax_benefit_system)
+            validate_scan(household_json, country.tax_benefit_system)
             validate_period_budgets(
                 household_json,
                 country.tax_benefit_system,
             )
     except ValueError as e:
-        record_error(e, handled=True, status_code=400, include_stack=False)
-        return _json_response(
-            {"status": "error", "message": str(e)},
-            status=400,
-        )
+        return _refuse(e)
 
-    # Detect partial monthly input + annual output combinations so partners
-    # see a heads-up that some months will read the engine's fallback. v1
-    # has no such warning; this is purely additive diagnostic.
+    # Say which parts of the request may not mean what the caller intended,
+    # and which a later release will refuse.
     with segment(SegmentName.PERIOD_WARNING_DETECTION):
-        period_warnings = detect_period_warnings(
-            household_json,
-            country.tax_benefit_system,
-        )
-    set_attribute("period_warning_count", len(period_warnings))
+        request_warnings = [
+            *detect_period_warnings(
+                household_json, country.tax_benefit_system
+            ),
+            *detect_future_refusals(
+                household_json, country.tax_benefit_system
+            ),
+            *detect_axis_refusals(household_json, country.tax_benefit_system),
+        ]
+    set_attribute("period_warning_count", len(request_warnings))
 
     # Check policy periods after household validation so clients still receive
     # the more specific household error first when both inputs are invalid.
@@ -240,25 +215,30 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
         with segment(SegmentName.PAYLOAD_VALIDATION):
             validate_policy_periods(policy_json)
     except ValueError as e:
-        record_error(e, handled=True, status_code=400, include_stack=False)
-        return _json_response(
-            {"status": "error", "message": str(e)},
-            status=400,
-        )
+        return _refuse(e)
 
     try:
-        result: dict
         with segment(SegmentName.CALCULATION):
-            result = country.calculate(household_json, policy_json)
+            result, calculation_warnings = country.calculate_with_warnings(
+                household_json, policy_json
+            )
+    except InvalidCalculationInputError as e:
+        return _refuse(e)
     except Exception as e:
-        logging.exception(e)
+        # The error's text can describe the API's internals, so it goes in
+        # the log, under a reference the caller can give.
+        reference = uuid4().hex
+        logging.exception("Calculation failed (reference %s)", reference)
         record_error(e, handled=True, status_code=500)
-        response_body = dict(
-            status="error",
-            message=f"Error calculating household under policy: {e}",
-        )
         return _json_response(
-            response_body,
+            {
+                "status": "error",
+                "message": (
+                    "The household could not be calculated because of an "
+                    "error in the API. If you report this, give the "
+                    f"reference {reference}."
+                ),
+            },
             status=500,
         )
 
@@ -270,8 +250,9 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
     )
 
     warning_messages = [w.message for w in deprecation_warnings] + [
-        w.message for w in period_warnings
+        w.message for w in request_warnings
     ]
+    warning_messages.extend(calculation_warnings)
     if warning_messages:
         # Serialize to strings on the wire; the structured dataclasses
         # stay available for any future caller that wants the fields.
@@ -282,5 +263,19 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
 
 def _json_response(payload: dict, *, status: int) -> Response:
     with segment(SegmentName.RESPONSE_SERIALIZATION):
-        body = json.dumps(payload)
+        try:
+            body = json.dumps(payload, allow_nan=False)
+        except ValueError:
+            # An input the response echoes can be a number JSON cannot hold.
+            body = json.dumps(_write_numbers(payload), allow_nan=False)
     return Response(body, status, mimetype="application/json")
+
+
+def _write_numbers(value):
+    if isinstance(value, float):
+        return write_number(value)
+    if isinstance(value, dict):
+        return {key: _write_numbers(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_write_numbers(item) for item in value]
+    return value

@@ -6,6 +6,14 @@ from policyengine_household_api.constants import COUNTRY_PACKAGE_VERSIONS
 from typing import Union
 from policyengine_household_api.utils.json import get_safe_json
 from policyengine_household_api.utils.number_inputs import read_number_inputs
+from policyengine_household_api.utils.period_inputs import (
+    normalize_period_keys,
+)
+from policyengine_household_api.utils.scan_axes import (
+    is_scan,
+    normalize_axes,
+)
+from policyengine_core.errors import SituationParsingError
 from policyengine_core.parameters import (
     ParameterNode,
     Parameter,
@@ -14,451 +22,15 @@ from policyengine_core.parameters import (
 )
 from policyengine_core.parameters import get_parameter
 from policyengine_core.model_api import Enum
-from policyengine_core.periods import instant, period as parse_period
-import copy
+from policyengine_core.periods import instant
+from datetime import date
+import logging
 import math
-from dataclasses import dataclass
+from uuid import uuid4
 
 
-# ---------------------------------------------------------------------------
-# Period key parsing
-# ---------------------------------------------------------------------------
-#
-# policyengine-core's `period(value)` is the canonical parser for situation
-# period keys. It returns a Period whose `unit` is one of "year" / "month" /
-# "day", and raises ValueError on garbage input. The household API only
-# distinguishes year vs. month, so we wrap that parser here.
-
-
-def _parsed_period(period_key: str):
-    """Return a Period for a string key, or None if it doesn't parse.
-
-    Wrapping policyengine-core's parser keeps the rest of this module free
-    of regex and gives one place to handle malformed keys (e.g. ``"2026-15"``).
-    """
-    try:
-        return parse_period(period_key)
-    except (TypeError, ValueError):
-        return None
-
-
-def _is_year_key(period_key: str) -> bool:
-    parsed = _parsed_period(period_key)
-    return parsed is not None and parsed.unit == "year"
-
-
-def _month_key_year(period_key: str) -> str | None:
-    """Return the four-digit year if ``period_key`` parses as a month, else None."""
-    parsed = _parsed_period(period_key)
-    if parsed is None or parsed.unit != "month":
-        return None
-    return f"{parsed.start.year:04d}"
-
-
-def _is_numeric(value) -> bool:
-    """True for int/float numerics; rejects bool because ``bool`` ⊂ ``int`` in Python."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
-# ---------------------------------------------------------------------------
-# Household walk
-# ---------------------------------------------------------------------------
-#
-# Validation, warning detection, and YEAR-key expansion all need the same
-# household traversal: skip the top-level ``axes`` list, descend into each
-# entity instance, and yield each ``(variable, period_map)`` pair. A single
-# slot walker lets each pass focus on its rule instead of repeating the
-# nested-loop boilerplate.
-
-
-@dataclass(frozen=True)
-class _VariableSlot:
-    """A located period-map for one variable on one entity instance.
-
-    ``period_map`` is the live dict, so callers that want to mutate it
-    (the normalizer) and callers that only read (the validators and the
-    warning detector) can share the same iterator.
-    """
-
-    entity_plural: str
-    entity_id: str
-    variable_name: str
-    variable: object
-    period_map: dict
-
-
-def _walk_variable_slots(household: dict, system):
-    """Yield a ``_VariableSlot`` for every (entity, variable) period map.
-
-    Skips the top-level ``axes`` list, any non-dict value, and any
-    variable name the system doesn't recognize (Pydantic rejects unknown
-    names upstream; this is defense-in-depth so a stray key can't crash
-    the walk).
-    """
-    for entity_plural, entities in (household or {}).items():
-        if entity_plural == "axes" or not isinstance(entities, dict):
-            continue
-        for entity_id, entity_data in entities.items():
-            if not isinstance(entity_data, dict):
-                continue
-            for variable_name, period_map in entity_data.items():
-                if not isinstance(period_map, dict):
-                    continue
-                variable = system.variables.get(variable_name)
-                if variable is None:
-                    continue
-                yield _VariableSlot(
-                    entity_plural=entity_plural,
-                    entity_id=entity_id,
-                    variable_name=variable_name,
-                    variable=variable,
-                    period_map=period_map,
-                )
-
-
-# ---------------------------------------------------------------------------
-# Period-key validation
-# ---------------------------------------------------------------------------
-
-
-def validate_period_keys(household: dict, system) -> None:
-    """Reject any period key that doesn't parse as a year or month.
-
-    policyengine-core's ``period()`` raises on malformed strings; without
-    this check the engine would silently ignore the slot and the partner
-    would see a confusing zero. Surfacing it as a 400 with the offending
-    key gives them an explicit signal. Pydantic doesn't validate
-    period-key strings today, so this is the single defensive checkpoint.
-    """
-    for slot in _walk_variable_slots(household, system):
-        for period_key in slot.period_map:
-            if _parsed_period(period_key) is None:
-                raise ValueError(
-                    f"Invalid period key `{period_key}` for "
-                    f"`{slot.variable_name}` on "
-                    f"`{slot.entity_plural}/{slot.entity_id}`. "
-                    f'Expected a year (e.g. "2026") or a month '
-                    f'(e.g. "2026-01").'
-                )
-
-
-# ---------------------------------------------------------------------------
-# Period-shape warnings
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class PartialMonthlyInputWarning:
-    """Partial-month input on a MONTH-defined variable, paired with an
-    annual output request on another MONTH-defined variable for the same
-    year. The unset months read the engine's fallback (often 0, sometimes
-    a formula-derived value) and silently inflate the annual sum.
-    """
-
-    variable: str
-    entity_plural: str
-    entity_id: str
-    year: str
-    months_set: tuple[int, ...]
-
-    @property
-    def message(self) -> str:
-        sample = ", ".join(f"{self.year}-{m:02d}" for m in self.months_set[:3])
-        if len(self.months_set) > 3:
-            sample += ", ..."
-        missing = 12 - len(self.months_set)
-        return (
-            f"`{self.variable}` on `{self.entity_plural}/{self.entity_id}` was keyed "
-            f"for {len(self.months_set)} of 12 months in {self.year} ({sample}); "
-            f"the remaining {missing} months will read the engine's "
-            f"fallback value (often 0, sometimes a formula-derived value), "
-            f"not the value you set. Because an annual output is requested "
-            f"for {self.year}, those fallback values are summed into the annual "
-            f"total and may not match what you intended. To get an accurate "
-            f'annual figure, either send a yearly key (`{{"{self.year}": V}}`) '
-            f"or set all 12 monthly keys."
-        )
-
-
-# Type alias for any warning the detector can emit.
-PeriodWarning = PartialMonthlyInputWarning
-
-
-def detect_period_warnings(household: dict, system) -> list[PeriodWarning]:
-    """Return structured warnings for surprising request shapes.
-
-    Currently surfaces one kind of warning:
-
-    - ``PartialMonthlyInputWarning`` — partial monthly input on a
-      MONTH-defined variable paired with an annual output request for
-      the same year on any MONTH-defined variable. The unset months read
-      the engine's fallback (often 0, sometimes a formula-derived value)
-      and silently inflate the annual sum.
-
-    The hosted v1 API doesn't emit any warnings; this is purely additive
-    partner-facing diagnostic — the numeric output is unchanged.
-    """
-    warnings: list[PeriodWarning] = []
-    annual_month_output_years: set[str] = set()
-    monthly_inputs: dict[tuple[str, str, str, str], set[int]] = {}
-    # `(variable, entity, year)` tuples whose period map already carries a
-    # non-null year-key input. The normalizer fills the unset months from
-    # the year-input remainder, so the partial-monthly hazard does not
-    # apply — the unset months don't read the engine's fallback.
-    years_with_year_input: set[tuple[str, str, str, str]] = set()
-
-    for slot in _walk_variable_slots(household, system):
-        is_month_var = slot.variable.definition_period == "month"
-        for period_key, value in slot.period_map.items():
-            if value is None:
-                # Annual nulls on MONTH vars arm the missing-month
-                # hazard. YEAR-defined vars don't have months.
-                if is_month_var and _is_year_key(period_key):
-                    annual_month_output_years.add(period_key)
-                continue
-            if not is_month_var:
-                continue
-            if _is_year_key(period_key):
-                years_with_year_input.add(
-                    (
-                        slot.variable_name,
-                        slot.entity_plural,
-                        slot.entity_id,
-                        period_key,
-                    )
-                )
-                continue
-            year = _month_key_year(period_key)
-            if year is None:
-                continue
-            parsed = _parsed_period(period_key)
-            key = (
-                slot.variable_name,
-                slot.entity_plural,
-                slot.entity_id,
-                year,
-            )
-            monthly_inputs.setdefault(key, set()).add(parsed.start.month)
-
-    for (
-        variable_name,
-        entity_plural,
-        entity_id,
-        year,
-    ), months in monthly_inputs.items():
-        if year not in annual_month_output_years:
-            continue
-        if len(months) >= 12:
-            continue
-        # If the same period map also has a non-null year input for this
-        # year, the normalizer fills the unset months from the remainder
-        # — there's no missing-month hazard to warn about.
-        if (
-            variable_name,
-            entity_plural,
-            entity_id,
-            year,
-        ) in years_with_year_input:
-            continue
-        warnings.append(
-            PartialMonthlyInputWarning(
-                variable=variable_name,
-                entity_plural=entity_plural,
-                entity_id=entity_id,
-                year=year,
-                months_set=tuple(sorted(months)),
-            )
-        )
-    return warnings
-
-
-# ---------------------------------------------------------------------------
-# Period-key normalization
-# ---------------------------------------------------------------------------
-#
-# When a numeric MONTH-defined variable receives both a year-key and same-
-# year monthly-key inputs, the API mirrors the hosted v1 API and OpenFisca's
-# ``set_input_divide_by_period``: treat the year value as the annual total,
-# subtract any explicit monthly inputs, and split the remainder evenly
-# across the unset months (raw float, no rounding). Boolean / string / enum
-# year values broadcast to the unset months unchanged. If the explicit
-# monthlies sum to more than the annual total, ``validate_period_budgets``
-# rejects the request with a 400 (matching the ``ValueError("Inconsistent
-# input...")`` that OpenFisca raises in the same situation).
-
-
-def _is_numeric_value_type(variable) -> bool:
-    """True iff the variable's value_type is int or float (excluding bool)."""
-    vt = variable.value_type
-    return vt in (int, float)
-
-
-def validate_period_budgets(household: dict, system) -> None:
-    """Reject requests where all 12 monthly inputs disagree with the annual.
-
-    For numeric MONTH-defined variables, partners may send both a year key
-    (the annual total) and one or more monthly overrides. policyengine-core's
-    ``set_input_divide_by_period`` raises ``ValueError("Inconsistent input")``
-    in exactly one situation: every month of the year is explicit AND the
-    sum of those monthlies doesn't match the annual total. Partial-month
-    overrides (any number from 0 to 11 explicit months) are silently
-    accepted and the remainder is distributed across the unset months,
-    even when the remainder is negative. We mirror that exact rule so
-    partner integrations match v1 byte-for-byte.
-    """
-    for slot in _walk_variable_slots(household, system):
-        if slot.variable.definition_period != "month":
-            continue
-        if not _is_numeric_value_type(slot.variable):
-            continue
-        _check_year_budget(
-            period_map=slot.period_map,
-            variable_name=slot.variable_name,
-            entity_plural=slot.entity_plural,
-            entity_id=slot.entity_id,
-        )
-
-
-def _check_year_budget(
-    period_map: dict,
-    variable_name: str,
-    entity_plural: str,
-    entity_id: str,
-) -> None:
-    for period_key, value in list(period_map.items()):
-        if not _is_year_key(period_key):
-            continue
-        if not _is_numeric(value):
-            continue
-        year = period_key
-        explicit_months: dict[int, float] = {}
-        for inner_key, inner_value in period_map.items():
-            if _month_key_year(inner_key) != year:
-                continue
-            if not _is_numeric(inner_value):
-                continue
-            month = _parsed_period(inner_key).start.month
-            explicit_months[month] = float(inner_value)
-        # v1 raises only when every month is explicit and the sum
-        # disagrees with the annual; partial monthlies are silently
-        # distributed (even if the remainder is negative).
-        if len(explicit_months) < 12:
-            continue
-        explicit_sum = sum(explicit_months.values())
-        if explicit_sum != float(value):
-            raise ValueError(
-                f"Inconsistent input: monthly values for `{variable_name}` on "
-                f"`{entity_plural}/{entity_id}` in {year} sum to "
-                f"{explicit_sum}, which doesn't match the annual total {value}."
-            )
-
-
-def _normalize_period_keys(household: dict, system) -> dict:
-    """Return a deep-copied household with YEAR-keyed inputs expanded to months.
-
-    policyengine-core's ``Simulation(situation=...)`` silently drops a year-
-    period assignment on a MONTH-defined variable (see issue #1489). The
-    hosted v1 API distributes the annual value across the year so partners
-    get a sensible answer. To match that behavior, this normalizer walks the
-    situation, looks up each variable's ``definition_period``, and rewrites
-    YEAR-keyed values for MONTH-defined variables before the engine sees them.
-
-    Behavior per value type:
-
-    - **numeric**: the year value is treated as the annual total. Any
-      explicit monthly values for the same year are preserved (they
-      override that month) and the remainder ``V − sum(explicit)`` is
-      split evenly across the unset months as a raw float — matches
-      v1's ``163.63637``-style emission. Rounding here would introduce
-      drift the engine sums back differently.
-    - **boolean / string / enum**: the year value is broadcast unchanged
-      to the unset months. Explicit monthly values still override.
-    - **null (output request)**: the YEAR key is left alone so the engine
-      returns the annual sum across the 12 monthly values.
-
-    The original household is never mutated, so the response can echo the
-    partner's keys verbatim.
-    """
-    normalized = copy.deepcopy(household)
-    for slot in _walk_variable_slots(normalized, system):
-        if slot.variable.definition_period != "month":
-            continue
-        _expand_year_keys_in_place(slot.period_map, slot.variable)
-    return normalized
-
-
-def _expand_year_keys_in_place(period_map: dict, variable) -> None:
-    is_numeric = _is_numeric_value_type(variable)
-    for period_key in list(period_map.keys()):
-        if not _is_year_key(period_key):
-            continue
-        value = period_map[period_key]
-        if value is None:
-            # Output request — keep the YEAR key so the engine sums the months.
-            continue
-        year = period_key
-        if is_numeric and _is_numeric(value):
-            _distribute_numeric_year_value(period_map, year, float(value))
-        else:
-            _broadcast_year_value(period_map, year, value)
-
-
-def _distribute_numeric_year_value(
-    period_map: dict, year: str, annual_value: float
-) -> None:
-    """Distribute an annual numeric V across the 12 months of ``year``.
-
-    Explicit monthly values for the same year are preserved (the partner
-    is overriding that month). The remainder ``V − sum(explicit)`` is
-    split evenly across the unset months as a raw float, matching the
-    hosted v1 API and OpenFisca's ``set_input_divide_by_period`` —
-    including the case where the remainder is negative (sum of explicit
-    months > annual). ``validate_period_budgets`` only rejects the
-    fully-explicit-12-months case where sum != annual; partial monthlies
-    are silently distributed even if that pushes the unset months
-    negative, exactly like v1.
-    """
-    explicit_months: dict[int, float] = {}
-    for inner_key, inner_value in period_map.items():
-        if _month_key_year(inner_key) != year:
-            continue
-        if not _is_numeric(inner_value):
-            continue
-        month = _parsed_period(inner_key).start.month
-        explicit_months[month] = float(inner_value)
-
-    unset_count = 12 - len(explicit_months)
-    if unset_count <= 0:
-        # All 12 months are explicit. validate_period_budgets has already
-        # confirmed they sum to == annual_value, so just remove the YEAR key.
-        del period_map[year]
-        return
-
-    remainder = annual_value - sum(explicit_months.values())
-    per_unset = remainder / unset_count
-    del period_map[year]
-    for month in range(1, 13):
-        month_key = f"{year}-{month:02d}"
-        if month in explicit_months:
-            continue
-        # Overwrite missing slots and None (output-request) slots; explicit
-        # non-null monthly inputs are already in `explicit_months` so this
-        # branch only fires for unset / null slots.
-        if period_map.get(month_key) is None:
-            period_map[month_key] = per_unset
-
-
-def _broadcast_year_value(period_map: dict, year: str, value) -> None:
-    """Broadcast a non-numeric annual value (bool/str/enum) to every month.
-
-    Explicit monthly values already in the period map win — partners can
-    set a year-wide value and override one month explicitly.
-    """
-    del period_map[year]
-    for month in range(1, 13):
-        month_key = f"{year}-{month:02d}"
-        if period_map.get(month_key) is None:
-            period_map[month_key] = value
+class InvalidCalculationInputError(ValueError):
+    """The household or policy has a value the country model cannot use."""
 
 
 def validate_policy_periods(policy_json: Union[dict, None]) -> None:
@@ -856,15 +428,12 @@ class PolicyEngineCountry:
         Both simulation builders consume the result: the standard builder
         applies it to a cloned system, and the UK builder routes it
         through a Scenario (which does no casting of its own). Parameter
-        paths are resolved against the shared system purely to learn each
+        paths are resolved against the shared system only to find each
         node type; nothing is mutated.
 
-        Called directly, raises ``ValueError`` for malformed period keys
-        or uncastable values. The calculate endpoint validates policy
-        period keys before entering its calculation handler and returns
-        those validation failures as 400 responses. Value-cast failures
-        occur inside the calculation handler and therefore surface as 500
-        responses, preserving the API's existing behavior.
+        Raises ``ValueError`` for malformed period keys, and an
+        ``InvalidCalculationInputError`` for a parameter the model lacks or
+        a value it cannot read.
         """
         if not reform:
             return None
@@ -873,13 +442,18 @@ class PolicyEngineCountry:
 
         cast: dict = {}
         for parameter_name, changes in reform.items():
-            parameter = get_parameter(
-                self.tax_benefit_system.parameters, parameter_name
-            )
-            cast[parameter_name] = {
-                time_period: self._cast_reform_value(parameter, value)
-                for time_period, value in changes.items()
-            }
+            try:
+                parameter = get_parameter(
+                    self.tax_benefit_system.parameters, parameter_name
+                )
+                cast[parameter_name] = {
+                    time_period: self._cast_reform_value(parameter, value)
+                    for time_period, value in changes.items()
+                }
+            except Exception as error:
+                raise InvalidCalculationInputError(
+                    f"Cannot read `policy.{parameter_name}`: {error}"
+                ) from error
         return cast
 
     def _build_simulation_standard(
@@ -944,39 +518,18 @@ class PolicyEngineCountry:
     def _axes_result_values_standard(
         self, result, count_entities: int, entity_index: int, variable
     ) -> list:
-        """Reshape an axes-scan result into this entity's value list.
-
-        Decode enum names before reshaping. Keep the existing float cast for
-        every other value type so numerical axes results retain their stable
-        API representation.
-        """
+        """Return this entity's value at each point of a scan."""
         if variable.value_type == Enum:
-            return (
-                result.decode_to_str()
-                .reshape((-1, count_entities))
-                .T[entity_index]
-                .tolist()
-            )
-
-        values = (
-            result.astype(float)
-            .reshape((-1, count_entities))
-            .T[entity_index]
-            .tolist()
-        )
-        if any(math.isinf(value) for value in values):
-            raise ValueError("Infinite value")
-        return values
+            result = result.decode_to_str()
+        values = result.reshape((-1, count_entities)).T[entity_index]
+        if variable.value_type is float:
+            return [write_number(value) for value in values.tolist()]
+        return [_write_value(value, variable) for value in values]
 
     def _axes_result_values_uk(
         self, result, count_entities: int, entity_index: int, variable
     ) -> list:
-        """UK axes results: enums arrive as decoded string arrays.
-
-        The wrapper Simulation decodes enum results before returning, so
-        the standard float cast would raise and the axes error handler
-        would silently null the slot; return the names instead.
-        """
+        """UK axes results: enums arrive as decoded string arrays."""
         if variable.value_type == Enum:
             return (
                 result.reshape((-1, count_entities)).T[entity_index].tolist()
@@ -999,91 +552,135 @@ class PolicyEngineCountry:
         self,
         household: dict,
         reform: Union[dict, None] = None,
-    ):
+    ) -> dict:
+        """Return the household with each requested value filled in."""
+        return self.calculate_with_warnings(household, reform)[0]
+
+    def calculate_with_warnings(
+        self,
+        household: dict,
+        reform: Union[dict, None] = None,
+    ) -> tuple[dict, list[str]]:
+        """Fill in each requested value, and say which ones have none.
+
+        Raises ``InvalidCalculationInputError`` when the model cannot read the
+        household or the policy.
+        """
         reform = self._cast_reform_values(reform)
 
         # Check the household as it was given: normalizing drops an annual
         # value whose months are all given.
         read_number_inputs(household, self.tax_benefit_system)
 
-        # Hand a normalized copy to the engine so YEAR-keyed inputs on
-        # MONTH-defined variables behave like the hosted v1 API instead of
-        # being silently dropped (issue #1489). The normalizer deep-copies
-        # internally so the original `household` is intact and the response
-        # can echo back the partner's keys. It reads only variable
-        # metadata, which a parametric reform never changes, so the shared
-        # system serves both builders here.
-        normalized_household = _normalize_period_keys(
-            household, self.tax_benefit_system
+        # Normalizing copies the household, so the response can echo the
+        # caller's own keys. It reads only variable metadata, which a
+        # parametric reform never changes, so the shared system serves both
+        # builders here.
+        normalized_household = read_number_inputs(
+            normalize_period_keys(household, self.tax_benefit_system),
+            self.tax_benefit_system,
         )
+        axes = normalized_household.pop("axes", None)
+        point_count = 1
+        if axes is not None:
+            axes = normalize_axes(axes)
+            normalized_household["axes"] = axes
+            point_count = math.prod(
+                dimension[0]["count"] for dimension in axes
+            )
 
-        system, simulation = self._build_simulation(
-            read_number_inputs(normalized_household, self.tax_benefit_system),
-            reform,
-        )
+        try:
+            system, simulation = self._build_simulation(
+                normalized_household, reform
+            )
+        except (SituationParsingError, ValueError) as error:
+            # Building the simulation only reads the request, and the models
+            # raise these to say what is wrong with it.
+            raise InvalidCalculationInputError(
+                f"Invalid household payload: {error}"
+            ) from error
 
-        # Independent clone for the response-building loop below, which
-        # mutates `household` to fill in computed values. Not related to
-        # the normalizer above — that one's already a separate copy.
+        # The loop below fills in this copy.
         household = json.loads(json.dumps(household))
-
-        requested_computations = get_requested_computations(household)
+        warnings = []
 
         for (
             entity_plural,
             entity_id,
             variable_name,
             period,
-        ) in requested_computations:
+        ) in get_requested_computations(household):
             try:
                 variable = system.get_variable(variable_name)
+                _calculate_prerequisites(simulation, system, variable, period)
                 result = simulation.calculate(variable_name, period)
                 population = simulation.get_population(entity_plural)
-                if "axes" in household:
-                    count_entities = len(household[entity_plural])
-                    entity_index = 0
-                    for _entity_id in household[entity_plural].keys():
-                        if _entity_id == entity_id:
-                            break
-                        entity_index += 1
-                    household[entity_plural][entity_id][variable_name][
-                        period
-                    ] = self._axes_result_values(
+                if is_scan(household):
+                    # The model adds groups for people the request leaves out
+                    # of one, after the request's own.
+                    count_entities = population.count // point_count
+                    entity_index = list(household[entity_plural]).index(
+                        entity_id
+                    )
+                    value = self._axes_result_values(
                         result, count_entities, entity_index, variable
                     )
                 else:
                     entity_index = population.get_index(entity_id)
                     if variable.value_type == Enum:
-                        entity_result = self._enum_result_name(
-                            result, entity_index
-                        )
-                    elif variable.value_type is float:
-                        entity_result = float(str(result[entity_index]))
-                        # Convert infinities to JSON infinities
-                        if entity_result == float("inf"):
-                            entity_result = "Infinity"
-                        elif entity_result == float("-inf"):
-                            entity_result = "-Infinity"
-                    elif variable.value_type is str:
-                        entity_result = str(result[entity_index])
+                        value = self._enum_result_name(result, entity_index)
                     else:
-                        entity_result = result.tolist()[entity_index]
+                        value = _write_value(result[entity_index], variable)
+            except Exception:
+                reference = uuid4().hex
+                logging.exception(
+                    "Could not calculate %s (reference %s)",
+                    variable_name,
+                    reference,
+                )
+                value = None
+                warnings.append(
+                    f"`{variable_name}` on `{entity_plural}/{entity_id}` for "
+                    f"`{period}` could not be calculated, so it is null. If "
+                    f"you report this, give the reference {reference}."
+                )
+            household[entity_plural][entity_id][variable_name][period] = value
 
-                    household[entity_plural][entity_id][variable_name][
-                        period
-                    ] = entity_result
-            except Exception as e:
-                if "axes" in household:
-                    pass
-                else:
-                    household[entity_plural][entity_id][variable_name][
-                        period
-                    ] = None
-                    print(
-                        f"Error computing {variable_name} for {entity_id}: {e}"
-                    )
+        return household, warnings
 
-        return household
+
+def _calculate_prerequisites(simulation, system, variable, period) -> None:
+    """Calculate the variables that core requires before ``variable``."""
+    prerequisites = []
+    required_name = variable.requires_computation_after
+    while required_name is not None and required_name not in prerequisites:
+        prerequisites.append(required_name)
+        required_name = system.get_variable(
+            required_name
+        ).requires_computation_after
+    for required_name in reversed(prerequisites):
+        simulation.calculate(required_name, period)
+
+
+def _write_value(value, variable):
+    """Return one calculated value as JSON can hold it."""
+    if variable.value_type is float:
+        return write_number(float(str(value)))
+    if variable.value_type is date:
+        written = str(value)[:10]
+        return None if written == "NaT" else written
+    if variable.value_type is str:
+        return str(value)
+    return value.item() if hasattr(value, "item") else value
+
+
+def write_number(value: float) -> float | str:
+    """Return a number as JSON can hold it: text, when it isn't finite."""
+    if math.isfinite(value):
+        return value
+    if math.isnan(value):
+        return "NaN"
+    return "Infinity" if value > 0 else "-Infinity"
 
 
 def get_requested_computations(household: dict):
