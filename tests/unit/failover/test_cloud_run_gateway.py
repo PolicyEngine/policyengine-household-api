@@ -1652,3 +1652,30 @@ def test__household_text_in_no_supported_format__reaches_no_worker(
         "format."
     )
     assert calls == []
+
+
+@pytest.mark.parametrize("path", ["/us/calculate", "/us/calculate_demo"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"household":{"people":{"\xff":{}}}}',
+        b'{"household":{"people":{"p":{}}},"extra":NaN}',
+        b'{"household":{"people":{"p":{}}},"extra":Infinity}',
+        b'{"household":{"people":{"p":{}}},"extra":-Infinity}',
+    ],
+)
+def test_gateway_rejects_invalid_encoding_or_constants_before_dispatch(
+    path, body
+):
+    calls = []
+
+    def record(*args):
+        calls.append(args)
+        return _json_response({})
+
+    client = _client(modal_request=record, fallback_request=record)
+    response = client.post(path, data=body, content_type="application/json")
+
+    assert response.status_code == 400
+    assert response.get_json()["message"]
+    assert calls == []

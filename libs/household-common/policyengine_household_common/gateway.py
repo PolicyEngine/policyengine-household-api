@@ -39,9 +39,13 @@ class ResolvedRoute(Protocol):
 
 
 class RequestVersionError(VersionRoutingError):
-    """Raised when a request contains an invalid version selector."""
+    """Raised when the request body is invalid for version routing."""
 
     pass
+
+
+def _reject_json_constant(value: str) -> None:
+    raise RequestVersionError(f"{value} is not a valid JSON number")
 
 
 def extract_requested_version(body: bytes) -> tuple[bytes, str]:
@@ -51,7 +55,11 @@ def extract_requested_version(body: bytes) -> tuple[bytes, str]:
         return body, "current"
 
     try:
-        payload = json.loads(body)
+        payload = json.loads(
+            body.decode("utf-8-sig"), parse_constant=_reject_json_constant
+        )
+    except UnicodeDecodeError as exc:
+        raise RequestVersionError("Request body must be valid UTF-8") from exc
     except json.JSONDecodeError:
         return body, "current"
 
