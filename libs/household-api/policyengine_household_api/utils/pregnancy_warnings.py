@@ -1,9 +1,9 @@
 """Warn when a pregnancy comes without the month that a state's rule reads.
 
-Ten states pay cash aid for a pregnancy alone only near the birth. From
-policyengine-us 2.299.4 the model follows those rules, so ``is_pregnant``
-without the month of the pregnancy, or without the due date in Utah, gives
-no such aid. The warning says so. It never changes a result.
+In ten states, cash aid for a pregnancy alone depends on the month of the
+pregnancy. From policyengine-us 2.299.4 the model follows those rules, so they
+read more than ``is_pregnant``. The warning names the missing entry. It says
+nothing about a result, and it never changes one.
 
 This module imports no country package. The caller passes the running model.
 """
@@ -14,8 +14,8 @@ import re
 from dataclasses import dataclass
 
 
-# Before this version the model paid the aid for ``is_pregnant`` alone in some
-# of these states, so the warning would be false.
+# Before this version the model read ``is_pregnant`` alone in some of these
+# states, so the warning would be false.
 FIRST_MODEL_VERSION = (2, 299, 4)
 
 _VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
@@ -26,155 +26,82 @@ _MONTH = "current_pregnancy_month"
 
 @dataclass(frozen=True)
 class PregnancyRule:
-    """What the model reads in one state before it pays for a pregnancy alone.
+    """The entries that one state's rule for a pregnancy alone reads.
 
-    The months are those of the parameters and formulas of policyengine-us
-    2.299.4. ``first_year`` and ``last_year`` are full calendar years, and a
-    rule without them holds for every year the model covers.
+    They are those of the formulas of policyengine-us 2.299.4. ``first_year``
+    and ``last_year`` are calendar years, and a rule without them holds for
+    every year the model covers.
     """
 
     state: str
-    # The end of "{state} pays cash aid for a pregnancy alone ...".
-    pays: str
-    # An entry with an example, given as month of the year and value.
-    example: tuple[str, str]
-    # Any one of these is enough for the rule. The first one is the example's.
+    # Any one of these gives the month of the pregnancy.
     entries: tuple[str, ...] = (_MONTH,)
-    # Entries that the rule needs besides.
-    needs: tuple[str, ...] = ()
-    # Entries that only the last sentence names.
-    mentions: tuple[str, ...] = ()
-    includes_none: str = "so this calculation includes none"
-    last_sentence: str = ""
+    # What the rule reads besides.
+    also_reads: tuple[str, ...] = ()
+    note: str = ""
     first_year: int = 0
     last_year: int = 9999
 
 
-# The parameters named below are under gov/states in policyengine-us.
 PREGNANCY_RULES: dict[str, tuple[PregnancyRule, ...]] = {
-    # de/dhss/tanf/eligibility/pregnancy_month
-    "DE": (PregnancyRule("Delaware", "from month 9", ("05", "9")),),
-    # fl/dcf/tanf/eligibility/pregnancy_month and
-    # pregnancy_month_with_work_restriction
+    "DE": (PregnancyRule("Delaware"),),
     "FL": (
         PregnancyRule(
             "Florida",
-            "from month 9, or from month 7 if a doctor has ordered the "
-            "person not to work",
-            ("05", "9"),
-            mentions=("fl_tca_has_verified_pregnancy_work_restriction",),
-            last_sentence=(
-                "Add `fl_tca_has_verified_pregnancy_work_restriction` if "
-                "there is such an order."
-            ),
+            also_reads=("fl_tca_has_verified_pregnancy_work_restriction",),
         ),
     ),
-    # hi/dhs/tanf/eligibility/pregnancy_month
-    "HI": (PregnancyRule("Hawaii", "from month 9", ("05", "9")),),
-    # id/tafi/eligibility/pregnancy_months_before_due until June 2026, then
-    # third_trimester_start_month
+    "HI": (PregnancyRule("Hawaii"),),
+    # Idaho's rule changed on July 1, 2026.
     "ID": (
         PregnancyRule(
             "Idaho",
-            "from three months before the month of the birth, if the person "
-            "is medically unable to work",
-            ("05", "3"),
             entries=("id_tafi_months_until_due",),
-            needs=("id_tafi_medically_unable_to_work",),
+            also_reads=("id_tafi_medically_unable_to_work",),
             first_year=2022,
             last_year=2025,
         ),
         PregnancyRule(
             "Idaho",
-            "from month 7, if the person is medically unable to work",
-            ("07", "7"),
-            needs=("id_tafi_medically_unable_to_work",),
-            mentions=("id_tafi_months_until_due",),
-            includes_none=(
-                "so this calculation includes none from July 2026 on"
+            also_reads=(
+                "id_tafi_medically_unable_to_work",
+                "id_tafi_months_until_due",
             ),
-            last_sentence=(
-                "For the months before July 2026 send "
-                "`id_tafi_months_until_due` instead of the month."
+            note=(
+                "Before July 2026 the last of these counts instead of the "
+                "month."
             ),
             first_year=2026,
             last_year=2026,
         ),
         PregnancyRule(
             "Idaho",
-            "from month 7, if the person is medically unable to work",
-            ("05", "7"),
-            needs=("id_tafi_medically_unable_to_work",),
+            also_reads=("id_tafi_medically_unable_to_work",),
             first_year=2027,
         ),
     ),
-    # la/dcfs/fitap/eligibility/minimum_pregnancy_month
-    "LA": (PregnancyRule("Louisiana", "from month 6", ("05", "6")),),
-    # me/dhhs/tanf/pregnancy_due_date_days and pregnancy_month/min
+    "LA": (PregnancyRule("Louisiana"),),
     "ME": (
         PregnancyRule(
-            "Maine",
-            "in the 90 days before the due date, or from month 7 if no due "
-            "date is sent",
-            ("05", "7"),
-            entries=(_MONTH, "me_tanf_expected_delivery_date"),
-            last_sentence=(
-                "Or send the due date as `me_tanf_expected_delivery_date`."
-            ),
+            "Maine", entries=(_MONTH, "me_tanf_expected_delivery_date")
         ),
     ),
-    # ne/dhhs/adc/eligibility/first_pregnancy_month
-    "NE": (
-        PregnancyRule(
-            "Nebraska", "from month 7", ("05", "7"), first_year=2016
-        ),
-    ),
-    # nm/hca/nm_works/eligibility/minimum_pregnancy_month, from July 2024
+    "NE": (PregnancyRule("Nebraska", first_year=2016),),
+    # From July 2024.
     "NM": (
         PregnancyRule(
             "New Mexico",
-            "from month 7, if the pregnancy is medically verified and the "
-            "child would live with the person and qualify once born",
-            ("07", "7"),
-            needs=(
+            also_reads=(
                 "nm_works_pregnancy_medically_verified",
                 "nm_works_unborn_child_eligible",
-            ),
-            includes_none=(
-                "so this calculation includes none from July 2024 on"
             ),
             first_year=2024,
-            last_year=2024,
-        ),
-        PregnancyRule(
-            "New Mexico",
-            "from month 7, if the pregnancy is medically verified and the "
-            "child would live with the person and qualify once born",
-            ("05", "7"),
-            needs=(
-                "nm_works_pregnancy_medically_verified",
-                "nm_works_unborn_child_eligible",
-            ),
-            first_year=2025,
         ),
     ),
-    # ut/dwf/fep/eligibility/months_before_due_month
-    "UT": (
-        PregnancyRule(
-            "Utah",
-            "from three months before the month of the verified due date",
-            ("05", '"{year}-08-15"'),
-            entries=("ut_fep_verified_due_date",),
-        ),
-    ),
-    # wi/dcf/works/placement/arp_pregnancy_month_threshold
+    "UT": (PregnancyRule("Utah", entries=("ut_fep_verified_due_date",)),),
     "WI": (
         PregnancyRule(
-            "Wisconsin",
-            "from month 7, if a doctor has verified that the pregnancy is at "
-            "risk and prevents work",
-            ("05", "7"),
-            needs=("wi_works_verified_at_risk_pregnancy",),
+            "Wisconsin", also_reads=("wi_works_verified_at_risk_pregnancy",)
         ),
     ),
 }
@@ -207,27 +134,21 @@ class PregnancyMonthWarning:
     @property
     def message(self) -> str:
         rule = self.rule
-        year = self.years[0]
-        month, value = rule.example
         entries = " or ".join(f"`{name}`" for name in rule.entries)
-        send = (
-            f"Send `{rule.entries[0]}` for each month, as in "
-            f'`{{"{year}-{month}": {value.format(year=year)}}}`'
-        )
-        if rule.needs:
-            send += ", with " + _join(f"`{name}`" for name in rule.needs)
-        return " ".join(
-            part
-            for part in (
-                f"`is_pregnant` on `people/{self.person}` came without "
-                f"{entries} for {_join(self.years)}.",
-                f"{rule.state} pays cash aid for a pregnancy alone "
-                f"{rule.pays}, {rule.includes_none}.",
-                f"{send}.",
-                rule.last_sentence,
-            )
-            if part
-        )
+        parts = [
+            f"`is_pregnant` on `people/{self.person}` came without {entries} "
+            f"for {_join(self.years)}.",
+            f"In {rule.state}, cash aid for a pregnancy alone depends on the "
+            "month of the pregnancy.",
+            f"Send {entries} with a key for each month, such as "
+            f"`{self.years[0]}-08`.",
+        ]
+        if rule.also_reads:
+            names = _join(f"`{name}`" for name in rule.also_reads)
+            parts.append(f"The rule also reads {names}.")
+        if rule.note:
+            parts.append(rule.note)
+        return " ".join(parts)
 
 
 def detect_pregnancy_warnings(
@@ -246,20 +167,20 @@ def detect_pregnancy_warnings(
     if not isinstance(people, dict):
         return []
 
-    swept = _axis_names(household)
+    axes = _axis_targets(household)
     warnings = []
-    for person, variables in people.items():
+    for index, (person, variables) in enumerate(people.items()):
         if not isinstance(variables, dict):
             continue
         years_by_rule: dict[PregnancyRule, list[str]] = {}
-        for year in _pregnant_years(variables):
+        for year in _years(variables, "is_pregnant", _is_yes):
             rule = _rule(_state(household, person, year), year, system)
-            if rule is None or any(
-                name in swept or _is_entered(name, variables, year, system)
+            if rule is not None and not any(
+                year in _years(variables, name)
+                or (name, year, str(index)) in axes
                 for name in rule.entries
             ):
-                continue
-            years_by_rule.setdefault(rule, []).append(year)
+                years_by_rule.setdefault(rule, []).append(year)
         warnings.extend(
             PregnancyMonthWarning(person=person, years=tuple(years), rule=rule)
             for rule, years in years_by_rule.items()
@@ -279,33 +200,20 @@ def _is_covered(model_version: str | None) -> bool:
 def _rule(state: str | None, year: str, system) -> PregnancyRule | None:
     for rule in PREGNANCY_RULES.get(state, ()):
         if rule.first_year <= int(year) <= rule.last_year:
-            names = (*rule.entries, *rule.needs, *rule.mentions)
+            names = (*rule.entries, *rule.also_reads)
             if all(name in system.variables for name in names):
                 return rule
     return None
 
 
-def _pregnant_years(variables: dict) -> list[str]:
-    """Return the years for which the person is entered as pregnant."""
-    years = {
-        year
-        for year, value in _values_by_year(variables.get("is_pregnant"))
-        if _is_yes(value)
-    }
-    return sorted(years)
-
-
-def _is_entered(name: str, variables: dict, year: str, system) -> bool:
-    """Whether the person has an entry that the model reads in ``year``.
-
-    The model carries an entry over to later years, unless the variable has a
-    formula.
-    """
-    carries_over = not getattr(system.variables[name], "formulas", None)
-    return any(
-        value is not None
-        and (entry_year == year or (carries_over and entry_year < year))
-        for entry_year, value in _values_by_year(variables.get(name))
+def _years(variables: dict, name: str, counts=lambda value: value is not None):
+    """Return the years for which the person has an entry that counts."""
+    return sorted(
+        {
+            year
+            for year, value in _values_by_year(variables.get(name))
+            if counts(value)
+        }
     )
 
 
@@ -341,17 +249,16 @@ def _values_by_year(period_map) -> list[tuple[str, object]]:
     return values
 
 
-def _axis_names(household: dict) -> set[str]:
-    """Return the variables that the request's axes set."""
+def _axis_targets(household: dict) -> list[tuple]:
+    """Return the variable, year and place in its group that each axis sets."""
     axes = household.get("axes")
-    if not isinstance(axes, list):
-        return set()
-    return {
-        axis["name"]
-        for entry in axes
+    return [
+        (axis.get("name"), match.group(), str(axis.get("index") or 0))
+        for entry in (axes if isinstance(axes, list) else ())
         for axis in (entry if isinstance(entry, list) else [entry])
-        if isinstance(axis, dict) and isinstance(axis.get("name"), str)
-    }
+        if isinstance(axis, dict)
+        and (match := _YEAR.search(str(axis.get("period"))))
+    ]
 
 
 def _is_yes(value) -> bool:

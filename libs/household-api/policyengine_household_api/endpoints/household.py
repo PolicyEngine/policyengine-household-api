@@ -239,8 +239,8 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
         )
     set_attribute("period_warning_count", len(period_warnings))
 
-    # Ten states pay cash aid for a pregnancy alone only near the birth. Say
-    # so when the request leaves out the month that their rules read.
+    # In ten states, cash aid for a pregnancy alone depends on the month of the
+    # pregnancy. Say so when the request leaves that month out.
     pregnancy_warnings = detect_pregnancy_warnings(
         household_json,
         country.tax_benefit_system,

@@ -10,6 +10,13 @@ from types import SimpleNamespace
 OLD_VERSION = "2.239.23"
 NEW_VERSION = "2.299.4"
 
+_ENTITIES = {
+    "person": "people",
+    "tax_unit": "tax_units",
+    "spm_unit": "spm_units",
+    "household": "households",
+}
+
 _SHARED = {
     "age": "people",
     "employment_income": "people",
@@ -54,25 +61,28 @@ _ONLY_NEW = {
 # The nine names that 2.299.4 no longer has in their old places.
 OLD_NAMES = dict(_ONLY_OLD)
 
-# Variables with a formula. The model doesn't carry their entries over.
-_WITH_FORMULA = {
-    "ut_fep_verified_due_date",
-    "fl_tca_has_verified_pregnancy_work_restriction",
-}
-
 
 def fake_system(places: dict[str, str]):
     """Return a system whose variables stand on the given entity plurals."""
     return SimpleNamespace(
         variables={
-            name: SimpleNamespace(
-                entity=SimpleNamespace(plural=plural),
-                formulas={"0001-01-01": len} if name in _WITH_FORMULA else {},
-            )
+            name: SimpleNamespace(entity=SimpleNamespace(plural=plural))
             for name, plural in places.items()
         },
-        entities=[],
+        entities=[
+            SimpleNamespace(key=key, plural=plural)
+            for key, plural in _ENTITIES.items()
+        ],
     )
+
+
+def is_replaced(name: str, system) -> bool:
+    """Whether a model lacks an old name in its old place.
+
+    A later version of the model can have one of the names again.
+    """
+    variable = system.variables.get(name)
+    return variable is None or variable.entity.plural != OLD_NAMES[name]
 
 
 old_us_model = fake_system({**_SHARED, **_ONLY_OLD})

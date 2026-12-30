@@ -1,17 +1,16 @@
 """Check the old names and the pregnancy warning against the pinned US model.
 
-The lists in the API name variables, places and months of the model. A model
-update that changes one of them fails here, so that the list is changed too.
+The lists in the API name variables of the model and their places. A model
+update that drops one of them fails here, so that the list is changed too. An
+old name that a later model has again passes through, and its tests skip.
 """
 
 import copy
 
 import pytest
-from policyengine_core.parameters import get_parameter
 
 from policyengine_household_api.country import COUNTRIES
 from policyengine_household_api.utils.pregnancy_warnings import (
-    PREGNANCY_RULES,
     detect_pregnancy_warnings,
 )
 from policyengine_household_common.deprecated_inputs import (
@@ -20,6 +19,7 @@ from policyengine_household_common.deprecated_inputs import (
     replaced_variable,
     restore_old_names,
 )
+from tests.fixtures.us_models import is_replaced
 
 ALAMEDA = "ca_ala_general_assistance_personal_property_eligible"
 DENVER_OLD = "has_co_denver_dhs_elderly_disabled"
@@ -67,6 +67,11 @@ def household_of(people, state, **groups):
     return household
 
 
+def skip_unless_replaced(name, country):
+    if not is_replaced(name, country.tax_benefit_system):
+        pytest.skip(f"the model has {name} again")
+
+
 def calculate_with_old_names(household, country):
     filtered = drop_deprecated_inputs(household, country.tax_benefit_system)
     result = country.calculate(filtered.household)
@@ -75,30 +80,46 @@ def calculate_with_old_names(household, country):
 
 class TestOldNames:
     @pytest.mark.parametrize("name, entry", REPLACED_VARIABLES.items())
-    def test__entry_applies_to_the_pinned_model(self, us, name, entry):
+    def test__old_name__passes_through_or_has_a_successor(
+        self, us, name, entry
+    ):
         system = us.tax_benefit_system
+        household = household_of({"ann": {}}, "CA")
+        next(iter(household[entry.place].values()))[name] = {"2026": None}
 
-        assert replaced_variable(name, entry.place, system) is entry
+        result = drop_deprecated_inputs(household, system)
+
+        if is_replaced(name, system):
+            assert replaced_variable(name, entry.place, system) is entry
+            assert len(result.warnings) == 1
+        else:
+            assert result.household == household
+            assert result.warnings == []
 
     def test__renamed_entry__counts_like_the_new_name(self, us):
-        def tax_with(name):
+        skip_unless_replaced(REFUNDABLE_OLD, us)
+
+        def tax_with(**credits):
             household = household_of(
                 {"ann": {"employment_income": {"2026": 40_000}}},
                 "LA",
-                tax_units={
-                    name: {"2026": 100},
-                    "la_income_tax": {"2026": None},
-                },
+                tax_units={**credits, "la_income_tax": {"2026": None}},
             )
             result, _ = calculate_with_old_names(household, us)
             return result["tax_units"]["unit of ann"]["la_income_tax"]["2026"]
 
-        assert tax_with(REFUNDABLE_OLD) == tax_with(REFUNDABLE_NEW)
-        assert tax_with(REFUNDABLE_OLD) == pytest.approx(
-            tax_with("la_school_readiness_credit") - 100, abs=0.01
+        with_old_name = tax_with(**{REFUNDABLE_OLD: {"2026": 100}})
+        with_both_names = tax_with(
+            **{REFUNDABLE_OLD: {"2026": 100}, REFUNDABLE_NEW: {"2025": None}}
         )
 
+        assert with_old_name == tax_with(**{REFUNDABLE_NEW: {"2026": 100}})
+        assert with_old_name == with_both_names
+        assert with_old_name == pytest.approx(tax_with() - 100, abs=0.01)
+
     def test__alameda__unit_passes_only_if_everybody_does(self, us):
+        skip_unless_replaced(ALAMEDA, us)
+
         def results(ann_property):
             household = household_of(
                 {
@@ -120,7 +141,27 @@ class TestOldNames:
         assert results(0) == (True, True, True)
         assert results(50_000) == (False, True, False)
 
+    @pytest.mark.parametrize("last_month, answer", [(11, True), (12, False)])
+    def test__alameda__a_year_is_december(self, us, last_month, answer):
+        skip_unless_replaced(ALAMEDA, us)
+        household = household_of(
+            {
+                "ann": {ALAMEDA: {"2026": True, "2026-01": False}},
+                "bo": {ALAMEDA: {"2026": True, f"2026-{last_month}": False}},
+            },
+            "CA",
+            spm_units={ALAMEDA: {"2026": None, "2026-12": None}},
+        )
+
+        result, _ = calculate_with_old_names(household, us)
+
+        assert result["spm_units"]["home"][ALAMEDA] == {
+            "2026": answer,
+            "2026-12": answer,
+        }
+
     def test__denver__unit_qualifies_if_anybody_does(self, us):
+        skip_unless_replaced(DENVER_OLD, us)
         household = household_of(
             {"ann": {"is_disabled": {"2026": True}}, "bo": {}},
             "CO",
@@ -134,6 +175,7 @@ class TestOldNames:
         assert result["spm_units"]["home"][DENVER_OLD] == {"2026": True}
 
     def test__results_along_an_axis__stand_under_the_old_name(self, us):
+        skip_unless_replaced(DENVER_OLD, us)
         household = household_of(
             {"ann": {}, "bo": {}},
             "CO",
@@ -158,69 +200,7 @@ class TestOldNames:
         assert result["spm_units"]["home"][DENVER_OLD] == {"2026": [0.0, 1.0]}
 
 
-STATES = "gov.states"
-MONTHS_IN_THE_MODEL = [
-    ("DE", f"{STATES}.de.dhss.tanf.eligibility.pregnancy_month", "month {}"),
-    ("FL", f"{STATES}.fl.dcf.tanf.eligibility.pregnancy_month", "month {}"),
-    (
-        "FL",
-        f"{STATES}.fl.dcf.tanf.eligibility"
-        ".pregnancy_month_with_work_restriction",
-        "month {}",
-    ),
-    ("HI", f"{STATES}.hi.dhs.tanf.eligibility.pregnancy_month", "month {}"),
-    (
-        "ID",
-        f"{STATES}.id.tafi.eligibility.third_trimester_start_month",
-        "month {}",
-    ),
-    (
-        "LA",
-        f"{STATES}.la.dcfs.fitap.eligibility.minimum_pregnancy_month",
-        "month {}",
-    ),
-    ("ME", f"{STATES}.me.dhhs.tanf.pregnancy_due_date_days", "{} days"),
-    ("ME", f"{STATES}.me.dhhs.tanf.pregnancy_month.min", "month {}"),
-    (
-        "NE",
-        f"{STATES}.ne.dhhs.adc.eligibility.first_pregnancy_month",
-        "month {}",
-    ),
-    (
-        "NM",
-        f"{STATES}.nm.hca.nm_works.eligibility.minimum_pregnancy_month",
-        "month {}",
-    ),
-    (
-        "WI",
-        f"{STATES}.wi.dcf.works.placement.arp_pregnancy_month_threshold",
-        "month {}",
-    ),
-]
-
-
 class TestPregnancyRules:
-    @pytest.mark.parametrize("state, path, words", MONTHS_IN_THE_MODEL)
-    def test__month_in_the_text__is_the_parameter(
-        self, us, state, path, words
-    ):
-        parameter = get_parameter(us.tax_benefit_system.parameters, path)
-        rule = PREGNANCY_RULES[state][-1]
-
-        assert words.format(int(parameter("2027-01-01"))) in rule.pays
-
-    @pytest.mark.parametrize(
-        "path",
-        [
-            f"{STATES}.ut.dwf.fep.eligibility.months_before_due_month",
-            f"{STATES}.id.tafi.eligibility.pregnancy_months_before_due",
-        ],
-    )
-    def test__three_months_before__is_the_parameter(self, us, path):
-        parameter = get_parameter(us.tax_benefit_system.parameters, path)
-
-        assert parameter("2025-01-01") == 3
-
     @pytest.mark.parametrize(
         "state, entries",
         [
@@ -268,10 +248,10 @@ class TestPregnancyRules:
             {name: {"2026-07": value} for name, value in entries.items()}
         )
 
+        def aid(household):
+            result = us.calculate(household)
+            return result["spm_units"]["home"]["tanf"]["2026"]
+
         assert len(pregnancy_warnings(without, us)) == 1
-        assert us.calculate(without)["spm_units"]["home"]["tanf"] == {
-            "2026": 0
-        }
         assert pregnancy_warnings(with_entries, us) == []
-        aid = us.calculate(with_entries)["spm_units"]["home"]["tanf"]["2026"]
-        assert aid > 0
+        assert aid(with_entries) > aid(without)

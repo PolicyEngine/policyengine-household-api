@@ -108,7 +108,6 @@ class TestRenamedVariables:
         }
         assert response["tax_units"]["home"][old] == {"2026": 300}
         [warning] = result.warnings
-        assert warning.new_name == new
         assert warning.message.startswith(
             f"Input `{old}` on `tax_units/home` is deprecated and was read "
             f"as `{new}`. Use `{new}` instead"
@@ -145,10 +144,14 @@ class TestRenamedVariables:
         assert "was read as" in warning.message
         assert "given under both names" in warning.message
 
-    def test__both_names_entered__new_one_wins(self):
+    @pytest.mark.parametrize("new_value", [200, 0])
+    def test__both_names_entered__new_one_wins(self, new_value):
         household = request_with(
             "tax_units",
-            {REFUNDABLE_OLD: {"2026": 300}, REFUNDABLE_NEW: {"2026": 200}},
+            {
+                REFUNDABLE_OLD: {"2026": 300},
+                REFUNDABLE_NEW: {"2026": new_value},
+            },
         )
 
         result = filtered(household)
@@ -156,16 +159,34 @@ class TestRenamedVariables:
 
         assert result.household["tax_units"]["home"] == {
             "members": ["ann", "bo"],
-            REFUNDABLE_NEW: {"2026": 200},
+            REFUNDABLE_NEW: {"2026": new_value},
         }
         assert REFUNDABLE_OLD not in response["tax_units"]["home"]
         [warning] = result.warnings
         assert (
-            "was ignored for this calculation, because the request also "
-            f"holds `{REFUNDABLE_NEW}`" in warning.message
+            f"was read as `{REFUNDABLE_NEW}`, except where the request "
+            "already has an entry there for the same period."
+            in warning.message
         )
 
-    def test__old_entry_and_new_null__new_one_wins(self):
+    @pytest.mark.parametrize("old, new", RENAMED)
+    @pytest.mark.parametrize("new_value", [None, 200])
+    def test__names_in_different_years__are_merged(self, old, new, new_value):
+        household = request_with(
+            "tax_units", {old: {"2026": 100}, new: {"2025": new_value}}
+        )
+
+        result = filtered(household)
+        response = calculated(result, {("home", new): 7.0})
+
+        assert result.household["tax_units"]["home"][new] == {
+            "2025": new_value,
+            "2026": 100,
+        }
+        assert response["tax_units"]["home"][old] == {"2026": 100}
+        assert "except where" not in result.warnings[0].message
+
+    def test__old_entry_and_new_null__gives_the_entry(self):
         household = request_with(
             "tax_units",
             {REFUNDABLE_OLD: {"2026": 300}, REFUNDABLE_NEW: {"2026": None}},
@@ -174,9 +195,8 @@ class TestRenamedVariables:
         result = filtered(household)
 
         assert result.household["tax_units"]["home"][REFUNDABLE_NEW] == {
-            "2026": None
+            "2026": 300
         }
-        assert "was ignored" in result.warnings[0].message
 
     @pytest.mark.parametrize("new_value", [None, 200])
     def test__old_null_beside_new_name__shows_the_new_value(self, new_value):
@@ -198,10 +218,9 @@ class TestRenamedVariables:
 
 class TestIgnoredVariables:
     @pytest.mark.parametrize("name", IGNORED)
-    @pytest.mark.parametrize("value", [None, True])
-    def test__entry_or_null__is_dropped_with_warning(self, name, value):
+    def test__entry__is_dropped_with_warning(self, name):
         place = OLD_NAMES[name]
-        household = request_with(place, {name: {"2026": value}})
+        household = request_with(place, {name: {"2026": True}})
 
         result = filtered(household)
 
@@ -212,6 +231,38 @@ class TestIgnoredVariables:
         assert f"Input `{name}` on `{place}/" in warning.message
         assert "deprecated and was ignored" in warning.message
         assert warning.message.endswith(REPLACED_VARIABLES[name].hint)
+
+    @pytest.mark.parametrize("name", IGNORED)
+    def test__null__says_what_to_ask_for(self, name):
+        place = OLD_NAMES[name]
+        household = request_with(place, {name: {"2026": None}})
+
+        result = filtered(household)
+
+        assert errors_for(household) == []
+        assert result.household == request_with()
+        [warning] = result.warnings
+        assert f"Output `{name}` on `{place}/" in warning.message
+        assert "and its result isn't available. Ask for `" in warning.message
+        assert "Input" not in warning.message
+        for new_name in REPLACED_VARIABLES[name].points_to:
+            assert f"`{new_name}`" in warning.message
+
+    def test__entry_and_null__are_both_named(self):
+        name = "la_school_readiness_credit"
+        household = request_with(
+            "tax_units", {name: {"2025": 100, "2026": None}}
+        )
+
+        [warning] = filtered(household).warnings
+
+        assert warning.message == (
+            f"Input `{name}` on `tax_units/home` is deprecated and was "
+            "ignored for this calculation. "
+            f"{REPLACED_VARIABLES[name].hint} Output `{name}` on "
+            "`tax_units/home` is deprecated, and its result isn't available. "
+            f"Ask for `{REFUNDABLE_NEW}` and `{NON_REFUNDABLE_NEW}` instead."
+        )
 
 
 class TestAlamedaPropertyTest:
@@ -245,9 +296,36 @@ class TestAlamedaPropertyTest:
         assert result.household["people"]["bo"][ALAMEDA] == {"2026": True}
         [warning] = result.warnings
         assert (
-            "What the request holds on `people/ann` was kept."
-            in warning.message
+            "on each person in the unit, except where the request already has "
+            "an entry there for the same period." in warning.message
         )
+
+    @pytest.mark.parametrize(
+        "own, unit, merged",
+        [
+            # The person's entry covers its own periods, and no other.
+            (
+                {"2026-01": False},
+                {"2026-02": True},
+                {"2026-01": False, "2026-02": True},
+            ),
+            (
+                {"2026-01": False},
+                {"2026": True},
+                {"2026-01": False, "2026": True},
+            ),
+            ({"2026": 0}, {"2026-02": True}, {"2026": 0}),
+            ({"2026": None}, {"2026": True}, {"2026": True}),
+        ],
+    )
+    def test__person_and_unit__are_merged_by_period(self, own, unit, merged):
+        household = request_with("spm_units", {ALAMEDA: unit})
+        household["people"]["ann"][ALAMEDA] = own
+
+        result = filtered(household)
+
+        assert result.household["people"]["ann"][ALAMEDA] == merged
+        assert result.household["people"]["bo"][ALAMEDA] == unit
 
     def test__every_person_with_own_entry__unit_is_ignored(self):
         household = request_with("spm_units", {ALAMEDA: {"2026": True}})
@@ -261,10 +339,7 @@ class TestAlamedaPropertyTest:
         assert calculated(result, {})["spm_units"]["home"] == {
             "members": ["ann", "bo"]
         }
-        assert (
-            "was ignored for this calculation, because the request also holds"
-            in result.warnings[0].message
-        )
+        assert "except where the request" in result.warnings[0].message
 
     @pytest.mark.parametrize(
         "ann, bo, unit",
@@ -273,9 +348,6 @@ class TestAlamedaPropertyTest:
             (True, False, False),
             (False, False, False),
             (True, None, None),
-            # Asked for by year, the model gives the number of months.
-            (12, 5, 5),
-            (12, 0, 0),
         ],
     )
     def test__null_on_unit__is_true_only_if_all_are(self, ann, bo, unit):
@@ -295,21 +367,38 @@ class TestAlamedaPropertyTest:
         )
 
     @pytest.mark.parametrize(
-        "entered, calculated_months, unit",
-        [(True, 5, 5), (True, 12, 12), ("true", 5, 5), ("false", 5, False)],
+        "ann, bo, unit",
+        [
+            # Each fails in another month, but nobody in December.
+            (
+                {"2026": True, "2026-01": False},
+                {"2026": True, "2026-02": False},
+                True,
+            ),
+            ({"2026": True, "2026-12": False}, {"2026": True}, False),
+            ({"2026": "false", "2026-12": "true"}, {"2026": 1}, True),
+            ({"2026": None}, {"2026": True}, True),
+        ],
     )
-    def test__entered_answer__holds_for_every_month(
-        self, entered, calculated_months, unit
-    ):
+    def test__null_for_a_year__is_the_answer_for_december(self, ann, bo, unit):
         household = request_with("spm_units", {ALAMEDA: {"2026": None}})
-        household["people"]["ann"][ALAMEDA] = {"2026": entered}
+        household["people"]["ann"][ALAMEDA] = ann
+        household["people"]["bo"][ALAMEDA] = bo
 
-        response = calculated(
-            filtered(household), {("bo", ALAMEDA): calculated_months}
-        )
+        response = calculated(filtered(household), {("ann", ALAMEDA): True})
 
-        result = response["spm_units"]["home"][ALAMEDA]["2026"]
-        assert result == unit and type(result) is type(unit)
+        assert response["spm_units"]["home"][ALAMEDA] == {"2026": unit}
+
+    @pytest.mark.parametrize("value", [[None], [True], [[None]], {"x": None}])
+    def test__value_that_is_no_answer__raises_nothing(self, value):
+        # The model refuses most of these, so that is where an error belongs.
+        household = request_with("spm_units", {ALAMEDA: {"2026-01": None}})
+        household["people"]["ann"][ALAMEDA] = {"2026-01": value}
+
+        response = calculated(filtered(household), {("bo", ALAMEDA): True})
+
+        assert response["people"]["ann"][ALAMEDA] == {"2026-01": value}
+        json.dumps(response)
 
     def test__on_a_person__is_an_ordinary_variable(self):
         household = request_with("people", {ALAMEDA: {"2026": None}})
@@ -328,6 +417,18 @@ class TestAlamedaPropertyTest:
         assert result.household["spm_units"] == {"home": {}}
         assert ALAMEDA not in result.household["people"]["ann"]
         assert "was ignored" in result.warnings[0].message
+
+    def test__null_on_unit_without_members__says_what_to_ask_for(self):
+        household = request_with("spm_units", {ALAMEDA: {"2026": None}})
+        del household["spm_units"]["home"]["members"]
+
+        [warning] = filtered(household).warnings
+
+        assert warning.message == (
+            f"Output `{ALAMEDA}` on `spm_units/home` is deprecated, and its "
+            f"result isn't available. Ask for `{ALAMEDA}` on each person in "
+            "the unit instead."
+        )
 
 
 class TestDenverAgeOrDisabilityTest:
@@ -409,8 +510,9 @@ class TestDenverAgeOrDisabilityTest:
 
 class TestAxes:
     @staticmethod
-    def axis(name):
-        return {"name": name, "period": "2026", "min": 0, "max": 9, "count": 3}
+    def axis(name, **fields):
+        axis = {"name": name, "period": "2026", "min": 0, "max": 9, "count": 3}
+        return axis | fields
 
     @pytest.mark.parametrize("old, new", RENAMED)
     def test__renamed_axis__is_translated(self, old, new):
@@ -426,15 +528,41 @@ class TestAxes:
             f"as `{new}`." in warning.message
         )
 
-    def test__axes_under_both_names__new_one_wins(self):
+    def test__axes_for_the_same_thing__new_one_wins(self):
         household = request_with(
-            axes=[[self.axis(REFUNDABLE_OLD)], [self.axis(REFUNDABLE_NEW)]]
+            axes=[
+                [self.axis(REFUNDABLE_OLD)],
+                [self.axis(REFUNDABLE_NEW, index=0)],
+            ]
         )
 
         result = filtered(household)
 
-        assert result.household["axes"] == [[self.axis(REFUNDABLE_NEW)]]
-        assert "was ignored" in result.warnings[0].message
+        assert result.household["axes"] == [
+            [self.axis(REFUNDABLE_NEW, index=0)]
+        ]
+        assert (
+            "was ignored for this calculation, because another axis varies "
+            f"`{REFUNDABLE_NEW}` for the same period and `index`."
+            in result.warnings[0].message
+        )
+
+    @pytest.mark.parametrize("other", [{"period": "2025"}, {"index": 1}])
+    def test__axes_for_another_period_or_index__are_both_kept(self, other):
+        household = request_with(
+            axes=[
+                [self.axis(REFUNDABLE_OLD)],
+                [self.axis(REFUNDABLE_NEW, **other)],
+            ]
+        )
+
+        result = filtered(household)
+
+        assert result.household["axes"] == [
+            [self.axis(REFUNDABLE_NEW)],
+            [self.axis(REFUNDABLE_NEW, **other)],
+        ]
+        assert "was read as" in result.warnings[0].message
 
     @pytest.mark.parametrize("name", [*IGNORED, DENVER_OLD])
     def test__other_axis__is_dropped_with_warning(self, name):
@@ -452,13 +580,32 @@ class TestAxes:
             "ignored for this calculation." in warning.message
         )
 
-    def test__alameda_axis__varies_a_person_as_before(self):
+    def test__alameda_axis__varies_a_person(self):
         household = request_with(axes=[[self.axis(ALAMEDA)]])
 
         result = filtered(household)
 
         assert result.household == household
         assert result.warnings == []
+
+    @pytest.mark.parametrize("value", [None, True])
+    def test__alameda_axis_and_unit__warns_that_it_varies_one_person(
+        self, value
+    ):
+        axes = [[self.axis(ALAMEDA)]]
+        household = request_with(
+            "spm_units", {ALAMEDA: {"2026-03": value}}, axes=axes
+        )
+
+        result = filtered(household)
+
+        assert result.household["axes"] == axes
+        [_, warning] = result.warnings
+        assert warning.message == (
+            f"Input `{ALAMEDA}` on `axes[0][0].name` now varies one person, "
+            "the one at its `index`, and not the whole unit. To vary several "
+            "people together, add an axis for each to the same list."
+        )
 
     def test__results_along_an_axis__are_combined_step_by_step(self):
         household = request_with(
@@ -481,6 +628,8 @@ class TestAxes:
         unit = response["spm_units"]["home"]
         assert unit[ALAMEDA] == {"2026": [1.0, 1.0, 0.0]}
         assert unit[DENVER_OLD] == {"2026": [0.0, 1.0, 1.0]}
+        # The model gives numbers along an axis, not true and false.
+        assert json.dumps(unit[ALAMEDA]) == '{"2026": [1.0, 1.0, 0.0]}'
 
 
 class TestWhereTheListDoesNotApply:
@@ -547,16 +696,23 @@ class TestWhereTheListDoesNotApply:
         assert result.warnings == []
 
 
-def test__usage_counts__call_the_old_names_deprecated():
+def test__usage_counts__call_an_old_name_in_its_old_place_deprecated():
     household = request_with(
         "tax_units", {REFUNDABLE_OLD: {"2026": None}, "nonsense": {}}
     )
+    household["people"]["ann"] |= {REFUNDABLE_OLD: {}, ALAMEDA: {}}
+    household["spm_units"]["home"][ALAMEDA] = {"2026": None}
 
     status = {
-        summary.variable_name: summary.availability_status
+        (summary.variable_name, summary.entity_type): (
+            summary.availability_status
+        )
         for summary in extract_variable_usage(household, new_us_model)
     }
 
-    assert status[REFUNDABLE_OLD] == "deprecated_allowlisted"
-    assert status["nonsense"] == "unsupported"
-    assert status["age"] == "supported"
+    assert status[REFUNDABLE_OLD, "tax_unit"] == "deprecated_allowlisted"
+    assert status[REFUNDABLE_OLD, "person"] == "unsupported"
+    assert status[ALAMEDA, "spm_unit"] == "deprecated_allowlisted"
+    assert status[ALAMEDA, "person"] == "supported"
+    assert status["nonsense", "tax_unit"] == "unsupported"
+    assert status["age", "person"] == "supported"

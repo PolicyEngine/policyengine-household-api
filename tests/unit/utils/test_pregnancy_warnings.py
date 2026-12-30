@@ -1,6 +1,7 @@
 """Unit tests for the warning about a pregnancy without its month."""
 
 import copy
+import re
 
 import pytest
 
@@ -52,116 +53,113 @@ def messages_for(household, **kwargs):
     return [warning.message for warning in warnings_for(household, **kwargs)]
 
 
+def text(state, entries="`current_pregnancy_month`", year="2026", more=""):
+    """Return the message for the person ``you`` in one year."""
+    return (
+        f"`is_pregnant` on `people/you` came without {entries} for {year}. "
+        f"In {state}, cash aid for a pregnancy alone depends on the month of "
+        f"the pregnancy. Send {entries} with a key for each month, such as "
+        f"`{year}-08`.{more}"
+    )
+
+
 @pytest.mark.parametrize(
-    "state, name, first_month",
+    "state, expected",
     [
-        ("DE", "Delaware", 9),
-        ("HI", "Hawaii", 9),
-        ("LA", "Louisiana", 6),
-        ("NE", "Nebraska", 7),
+        ("DE", text("Delaware")),
+        (
+            "FL",
+            text(
+                "Florida",
+                more=" The rule also reads "
+                "`fl_tca_has_verified_pregnancy_work_restriction`.",
+            ),
+        ),
+        ("HI", text("Hawaii")),
+        ("LA", text("Louisiana")),
+        (
+            "ME",
+            text(
+                "Maine",
+                "`current_pregnancy_month` or "
+                "`me_tanf_expected_delivery_date`",
+            ),
+        ),
+        ("NE", text("Nebraska")),
+        (
+            "NM",
+            text(
+                "New Mexico",
+                more=" The rule also reads "
+                "`nm_works_pregnancy_medically_verified` and "
+                "`nm_works_unborn_child_eligible`.",
+            ),
+        ),
+        ("UT", text("Utah", "`ut_fep_verified_due_date`")),
+        (
+            "WI",
+            text(
+                "Wisconsin",
+                more=" The rule also reads "
+                "`wi_works_verified_at_risk_pregnancy`.",
+            ),
+        ),
     ],
 )
-def test__state_that_reads_only_the_month(state, name, first_month):
-    assert messages_for(pregnant_in(state)) == [
-        "`is_pregnant` on `people/you` came without "
-        f"`current_pregnancy_month` for 2026. {name} pays cash aid for a "
-        f"pregnancy alone from month {first_month}, so this calculation "
-        "includes none. Send `current_pregnancy_month` for each month, as in "
-        f'`{{"2026-05": {first_month}}}`.'
-    ]
+def test__each_state__names_its_entries(state, expected):
+    assert messages_for(pregnant_in(state)) == [expected]
 
 
-def test__florida__names_the_work_restriction():
-    assert messages_for(pregnant_in("FL")) == [
-        "`is_pregnant` on `people/you` came without "
-        "`current_pregnancy_month` for 2026. Florida pays cash aid for a "
-        "pregnancy alone from month 9, or from month 7 if a doctor has "
-        "ordered the person not to work, so this calculation includes none. "
-        "Send `current_pregnancy_month` for each month, as in "
-        '`{"2026-05": 9}`. Add '
-        "`fl_tca_has_verified_pregnancy_work_restriction` if there is such "
-        "an order."
-    ]
+@pytest.mark.parametrize(
+    "year, expected",
+    [
+        (
+            "2025",
+            text(
+                "Idaho",
+                "`id_tafi_months_until_due`",
+                "2025",
+                " The rule also reads `id_tafi_medically_unable_to_work`.",
+            ),
+        ),
+        (
+            "2026",
+            text(
+                "Idaho",
+                more=" The rule also reads "
+                "`id_tafi_medically_unable_to_work` and "
+                "`id_tafi_months_until_due`. Before July 2026 the last of "
+                "these counts instead of the month.",
+            ),
+        ),
+        (
+            "2027",
+            text(
+                "Idaho",
+                year="2027",
+                more=" The rule also reads "
+                "`id_tafi_medically_unable_to_work`.",
+            ),
+        ),
+    ],
+)
+def test__idaho__names_the_entry_of_the_year(year, expected):
+    assert messages_for(pregnant_in("ID", year=year)) == [expected]
 
 
-def test__maine__names_the_due_date():
-    assert messages_for(pregnant_in("ME")) == [
-        "`is_pregnant` on `people/you` came without "
-        "`current_pregnancy_month` or `me_tanf_expected_delivery_date` for "
-        "2026. Maine pays cash aid for a pregnancy alone in the 90 days "
-        "before the due date, or from month 7 if no due date is sent, so "
-        "this calculation includes none. Send `current_pregnancy_month` for "
-        'each month, as in `{"2026-05": 7}`. Or send the due date as '
-        "`me_tanf_expected_delivery_date`."
-    ]
+@pytest.mark.parametrize("state", PREGNANCY_RULES)
+def test__text__claims_no_month_and_no_result(state):
+    # A reform or a later model can change the first month, and other rules
+    # can bring the aid.
+    [message] = messages_for(pregnant_in(state))
+
+    numbers = re.findall(r"\d+", message.replace("2026-08", ""))
+    assert set(numbers) == {"2026"}
+    assert "includes" not in message
 
 
-def test__new_mexico__names_both_further_entries():
-    assert messages_for(pregnant_in("NM")) == [
-        "`is_pregnant` on `people/you` came without "
-        "`current_pregnancy_month` for 2026. New Mexico pays cash aid for a "
-        "pregnancy alone from month 7, if the pregnancy is medically "
-        "verified and the child would live with the person and qualify once "
-        "born, so this calculation includes none. Send "
-        "`current_pregnancy_month` for each month, as in "
-        '`{"2026-05": 7}`, with `nm_works_pregnancy_medically_verified` and '
-        "`nm_works_unborn_child_eligible`."
-    ]
-
-
-def test__wisconsin__names_the_verified_risk():
-    assert messages_for(pregnant_in("WI")) == [
-        "`is_pregnant` on `people/you` came without "
-        "`current_pregnancy_month` for 2026. Wisconsin pays cash aid for a "
-        "pregnancy alone from month 7, if a doctor has verified that the "
-        "pregnancy is at risk and prevents work, so this calculation "
-        "includes none. Send `current_pregnancy_month` for each month, as in "
-        '`{"2026-05": 7}`, with `wi_works_verified_at_risk_pregnancy`.'
-    ]
-
-
-def test__utah__reads_the_due_date():
-    assert messages_for(pregnant_in("UT")) == [
-        "`is_pregnant` on `people/you` came without "
-        "`ut_fep_verified_due_date` for 2026. Utah pays cash aid for a "
-        "pregnancy alone from three months before the month of the verified "
-        "due date, so this calculation includes none. Send "
-        "`ut_fep_verified_due_date` for each month, as in "
-        '`{"2026-05": "2026-08-15"}`.'
-    ]
-
-
-class TestIdaho:
-    """Idaho's rule changed on July 1, 2026, and reads another entry since."""
-
-    def test__until_2025__reads_the_months_until_the_birth(self):
-        [message] = messages_for(pregnant_in("ID", year="2025"))
-
-        assert "came without `id_tafi_months_until_due` for 2025" in message
-        assert "from three months before the month of the birth" in message
-        assert "includes none. Send `id_tafi_months_until_due`" in message
-        assert "with `id_tafi_medically_unable_to_work`" in message
-
-    def test__in_2026__reads_the_month_from_july(self):
-        [message] = messages_for(pregnant_in("ID"))
-
-        assert "came without `current_pregnancy_month` for 2026" in message
-        assert "from month 7, if the person is medically unable" in message
-        assert "includes none from July 2026 on." in message
-        assert "with `id_tafi_medically_unable_to_work`" in message
-        assert "before July 2026 send `id_tafi_months_until_due`" in message
-
-    def test__from_2027__reads_only_the_month(self):
-        [message] = messages_for(pregnant_in("ID", year="2027"))
-
-        assert "came without `current_pregnancy_month` for 2027" in message
-        assert "id_tafi_months_until_due" not in message
-
-
-def test__new_mexico__in_2024__pays_without_the_month_until_june():
-    [message] = messages_for(pregnant_in("NM", year="2024"))
-
-    assert "includes none from July 2024 on." in message
+def test__new_mexico__has_no_rule_before_2024():
+    assert len(messages_for(pregnant_in("NM", year="2024"))) == 1
     assert messages_for(pregnant_in("NM", year="2023")) == []
 
 
@@ -193,23 +191,52 @@ def test__null_month__counts_as_missing():
     assert len(warnings_for(household)) == 1
 
 
-def test__entry_for_another_year():
-    # The model carries an entry over to later years, but never back.
-    earlier = pregnant_in("HI", **{MONTH: {"2025-12": 5}})
-    later = pregnant_in("HI", **{MONTH: {"2027-01": 5}})
-    # Utah's due date has a formula, so it isn't carried over.
-    due_date = {"ut_fep_verified_due_date": {"2025": "2026-02-01"}}
+@pytest.mark.parametrize("month", ["2025-12", "2027-01"])
+def test__month_for_another_year__counts_as_missing(month):
+    household = pregnant_in("HI", **{MONTH: {month: 5}})
 
-    assert warnings_for(earlier) == []
-    assert len(warnings_for(later)) == 1
-    assert len(warnings_for(pregnant_in("UT", **due_date))) == 1
+    assert len(warnings_for(household)) == 1
 
 
-def test__month_varied_by_an_axis__no_warning():
+@pytest.mark.parametrize(
+    "axis, count",
+    [
+        ({"period": "2026-05"}, 0),
+        ({"period": "2026-05", "index": 0}, 0),
+        ({"period": "2027-04"}, 1),
+        ({"period": "2026-05", "index": 1}, 1),
+        ({"period": "2026-05", "name": "age"}, 1),
+        ({}, 1),
+    ],
+)
+def test__axis__counts_for_its_own_person_and_year(axis, count):
     household = pregnant_in("HI")
-    household["axes"] = [[{"name": MONTH, "min": 1, "max": 9, "count": 9}]]
+    household["people"]["ann"] = {}
+    household["axes"] = [
+        [{"name": MONTH, "min": 1, "max": 9, "count": 9} | axis]
+    ]
 
-    assert warnings_for(household) == []
+    assert len(warnings_for(household)) == count
+
+
+def test__axis_for_the_second_person__leaves_the_first_one():
+    household = pregnant_in("HI")
+    household["people"]["ann"] = {"is_pregnant": {"2026": True}}
+    household["households"]["home"]["members"].append("ann")
+    household["axes"] = [
+        [
+            {
+                "name": MONTH,
+                "period": "2026-05",
+                "index": 1,
+                "min": 1,
+                "max": 9,
+                "count": 9,
+            }
+        ]
+    ]
+
+    assert [w.person for w in warnings_for(household)] == ["you"]
 
 
 def test__two_people__only_the_one_without_a_month_is_named():
@@ -239,7 +266,7 @@ def test__several_years__share_one_warning():
     [message] = messages_for(household)
 
     assert "`current_pregnancy_month` for 2026 and 2027." in message
-    assert '`{"2026-05": 9}`' in message
+    assert "such as `2026-08`." in message
 
 
 def test__person_moves__only_the_year_in_the_state_counts():
@@ -305,7 +332,7 @@ def test__state_code_wins_over_state_name():
 
 
 class TestModelVersion:
-    """The older model paid the aid without the month in some states."""
+    """The older model read ``is_pregnant`` alone in some states."""
 
     @pytest.mark.parametrize("state", PREGNANCY_RULES)
     @pytest.mark.parametrize(

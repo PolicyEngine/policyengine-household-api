@@ -15,6 +15,7 @@ from policyengine_household_common.models.analytics import (
 from policyengine_household_common.deprecated_inputs import (
     DEPRECATED_VARIABLES,
     replaced_name,
+    replaced_variable,
 )
 from policyengine_household_common.household import VARIABLE_BLACKLIST
 
@@ -43,6 +44,8 @@ class _VariableUsageAccumulator:
     variable_name: str
     entity_type: str
     source: VariableSource
+    # An old name that the model no longer has in this place.
+    is_replaced: bool = False
     entity_ids: set[str] = field(default_factory=set)
     period_keys: set[str] = field(default_factory=set)
     granularities: set[PeriodGranularity] = field(default_factory=set)
@@ -184,6 +187,9 @@ def _add_entity_variable_usage(
     accumulator = _get_accumulator(
         accumulators, variable_name, entity_type, source
     )
+    accumulator.is_replaced = bool(
+        replaced_variable(variable_name, entity_group, system)
+    )
     accumulator.add_entity_periods(
         f"{entity_group}\0{entity_id}", period_keys, granularity
     )
@@ -219,6 +225,9 @@ def _extract_axis_variables(
                 entity_type,
                 VariableSource.AXIS,
             )
+            accumulator.is_replaced = bool(
+                replaced_name(variable_name, system)
+            )
             accumulator.add_axis_period(axis.get("period"))
 
 
@@ -243,11 +252,11 @@ def _to_summary(
     system,
 ) -> VariableUsageSummary:
     variable = getattr(system, "variables", {}).get(accumulator.variable_name)
-    if variable is not None:
+    if accumulator.is_replaced:
+        availability_status = AvailabilityStatus.DEPRECATED_ALLOWLISTED
+    elif variable is not None:
         availability_status = AvailabilityStatus.SUPPORTED
-    elif accumulator.variable_name in DEPRECATED_VARIABLES or replaced_name(
-        accumulator.variable_name, system
-    ):
+    elif accumulator.variable_name in DEPRECATED_VARIABLES:
         availability_status = AvailabilityStatus.DEPRECATED_ALLOWLISTED
     else:
         availability_status = AvailabilityStatus.UNSUPPORTED
@@ -271,7 +280,9 @@ def _entity_type_for_variable(
     entity_type_by_group: dict[str, str],
 ) -> str:
     variable = getattr(system, "variables", {}).get(variable_name)
-    if variable is not None:
+    if variable is not None and not replaced_variable(
+        variable_name, request_entity_group, system
+    ):
         entity_key = getattr(getattr(variable, "entity", None), "key", None)
         if isinstance(entity_key, str) and entity_key:
             return entity_key
