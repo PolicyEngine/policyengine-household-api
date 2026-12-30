@@ -25,7 +25,7 @@ DEPRECATED_VARIABLES: dict[str, str] = {
 
 # Names that policyengine-us 2.239.23 has and 2.299.4 replaced. Workers of both
 # versions run this code, so a hint applies only where the running model no
-# longer has the name (see ``_hint``).
+# longer has the name, or has it on another entity (see ``_hint``).
 REPLACED_VARIABLES: dict[str, str] = {
     "la_school_readiness_credit": (
         "Use `la_refundable_school_readiness_credit` and "
@@ -154,6 +154,11 @@ def is_ignored_name(variable_name: str, system) -> bool:
         variable_name in REPLACED_VARIABLES
         and "state_fips" in getattr(system, "variables", {})
     )
+
+
+def is_ignored_input(variable_name: str, entity_plural: str, system) -> bool:
+    """Return whether ``drop_deprecated_inputs`` drops a name in this place."""
+    return _hint(variable_name, entity_plural, system) is not None
 
 
 def _hint(variable_name: str, entity_plural: str, system) -> str | None:

@@ -87,8 +87,9 @@ def detect_pregnancy_warnings(
 ) -> list[str]:
     """Return one warning for each pregnant person and rule without an entry.
 
-    ``household`` has passed the endpoint's checks. ``system`` is the running
-    model, which has to know the names that the warning gives.
+    ``household`` comes from ``read_number_inputs``, so its numbers are numbers.
+    ``system`` is the running model, which has to know the names that the
+    warning gives.
     """
     version = [int(part) for part in re.findall(r"\d+", model_version or "")]
     if country_id != "us" or version < FIRST_MODEL_VERSION:
@@ -97,6 +98,11 @@ def detect_pregnancy_warnings(
     axes = _axis_targets(household)
     warnings = []
     for index, (person, variables) in enumerate(household["people"].items()):
+        given = {
+            (name, year)
+            for name, period_map in variables.items()
+            for year, _ in _by_year(period_map)
+        } | {(name, year) for name, year, place in axes if place == index}
         years = {
             year
             for year, value in _by_year(variables.get("is_pregnant"))
@@ -105,11 +111,12 @@ def detect_pregnancy_warnings(
         missing: dict[PregnancyRule, list[str]] = {}
         for year in sorted(years):
             rule = _rule(_state(household, person, year), int(year), system)
-            if rule is not None and not any(
-                year in dict(_by_year(variables.get(name)))
-                or (name, year, str(index)) in axes
-                for name in rule.entries + rule.earlier_entries
-            ):
+            if rule is None:
+                continue
+            names = rule.entries
+            if int(year) == rule.first_year:
+                names += rule.earlier_entries
+            if not any((name, year) in given for name in names):
                 missing.setdefault(rule, []).append(year)
         warnings += [
             _message(person, rule_years, rule)
@@ -132,12 +139,10 @@ def _message(person: str, years: list[str], rule: PregnancyRule) -> str:
 
 def _rule(state, year: int, system) -> PregnancyRule | None:
     """Return the state's rule in a year. A state is given by code or FIPS."""
-    if isinstance(state, str):
-        state = state.strip().lstrip("0")
     rules = [
         rule
         for rule in PREGNANCY_RULES
-        if state in (rule.code, rule.fips, str(rule.fips))
+        if state in (rule.code, rule.fips)
         and rule.first_year <= year
         and all(
             name in system.variables for name in rule.entries + rule.also_reads
@@ -177,11 +182,7 @@ def _by_year(period_map) -> list[tuple[str, object]]:
 def _axis_targets(household: dict) -> list[tuple]:
     """Return the variable, year and place in its group that each axis sets."""
     return [
-        (
-            axis["name"],
-            match.group(),
-            str(axis.get("index") or 0).lstrip("0") or "0",
-        )
+        (axis["name"], match.group(), axis.get("index") or 0)
         for entry in household.get("axes") or []
         for axis in (entry if isinstance(entry, list) else [entry])
         if (match := re.search(r"\d{4}", str(axis.get("period"))))

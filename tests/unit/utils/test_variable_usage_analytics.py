@@ -165,6 +165,36 @@ class TestExtractVariableUsage:
             == "unsupported"
         )
 
+    def test__name_on_another_entity__is_deprecated_only_in_its_old_place(
+        self,
+    ):
+        name = "ca_ala_general_assistance_personal_property_eligible"
+        system = fake_system()
+        system.variables[name] = system.variables["age"]
+        system.entities.append(
+            SimpleNamespace(key="spm_unit", plural="spm_units")
+        )
+        household = {
+            "people": {"you": {name: {"2026": None}}},
+            "spm_units": {
+                "spm_unit": {"members": ["you"], name: {"2026": None}}
+            },
+        }
+
+        summaries = extract_variable_usage(household, system)
+
+        assert [
+            (
+                summary.entity_type,
+                summary.availability_status,
+                summary.occurrence_count,
+            )
+            for summary in summaries
+        ] == [
+            ("person", "supported", 1),
+            ("spm_unit", "deprecated_allowlisted", 1),
+        ]
+
     def test__members__are_skipped(self):
         household = {
             "spm_units": {

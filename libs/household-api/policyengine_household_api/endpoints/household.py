@@ -213,7 +213,9 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
     # Validate inbound values and period data before reaching the compute layer.
     try:
         with segment(SegmentName.PAYLOAD_VALIDATION):
-            read_number_inputs(household_json, country.tax_benefit_system)
+            household_in_numbers = read_number_inputs(
+                household_json, country.tax_benefit_system
+            )
         with segment(SegmentName.PERIOD_VALIDATION):
             validate_period_keys(household_json, country.tax_benefit_system)
             validate_period_budgets(
@@ -237,7 +239,7 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
         )
     set_attribute("period_warning_count", len(period_warnings))
     pregnancy_warnings = detect_pregnancy_warnings(
-        household_json,
+        household_in_numbers,
         country.tax_benefit_system,
         country_id,
         country.policyengine_bundle.get("model_version"),

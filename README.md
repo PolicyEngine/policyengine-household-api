@@ -173,15 +173,16 @@ so you can correct the request before relying on the number.
 Output keys are echoed back exactly as you sent them. Input keys are
 preserved unchanged; the year-to-month split happens internally and never
 shows up in the response. The one exception is an old name that the API leaves
-out: it isn't in the response either (see Warnings).
+out: its key isn't in `result` (see Warnings).
 
 ## Warnings
 
 The API has a list of old variable names. If the running model no longer has
-one of them, the calculation leaves it out, and `warnings` says what to use
-instead. `warnings` also says when `is_pregnant` came without the month of the
-pregnancy in one of the ten US states where cash aid for a pregnancy alone
-depends on it. That needs policyengine-us 2.299.4 or later.
+one of them, or has it on another entity, the calculation leaves it out, and
+`warnings` says what to use instead. `warnings` also says when `is_pregnant`
+came without the month of the pregnancy in one of the ten US states where cash
+aid for a pregnancy alone depends on it. That needs policyengine-us 2.299.4 or
+later.
 
 ## Development rules
 

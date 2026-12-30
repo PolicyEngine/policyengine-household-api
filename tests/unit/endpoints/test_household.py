@@ -446,6 +446,46 @@ class TestCalculateEndpoint:
         assert type(warnings) is list and type(warnings[0]) is str
         assert set(without) == set(schema["required"])
 
+    def test__numbers_sent_as_text__count_for_the_pregnancy_warning(
+        self, client
+    ):
+        def warnings(**axes):
+            household = {
+                "people": {
+                    "you": {
+                        "age": {"2026": 28},
+                        "is_pregnant": {"2026": True},
+                    }
+                },
+                "households": {
+                    "household": {
+                        "members": ["you"],
+                        "state_fips": {"2026": "+015"},
+                    }
+                },
+                **axes,
+            }
+            response = client.post(
+                "/us/calculate",
+                json={"household": household},
+                headers=self.auth_headers,
+            )
+            assert response.status_code == 200
+            return json.loads(response.data).get("warnings", [])
+
+        month = {
+            "name": "current_pregnancy_month",
+            "period": "2026-07",
+            "index": " 0 ",
+            "min": 7,
+            "max": 8,
+            "count": 2,
+        }
+
+        [warning] = warnings()
+        assert "In Hawaii, cash aid" in warning
+        assert warnings(axes=[[month]]) == []
+
     def test__unknown_input_variable__returns_400_with_errors(self, client):
         household = {
             **valid_household_requesting_ctc_calculation,

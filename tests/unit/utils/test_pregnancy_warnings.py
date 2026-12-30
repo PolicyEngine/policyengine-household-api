@@ -121,7 +121,7 @@ def test__null_month__counts_as_missing():
     "axis, count",
     [
         ({"period": "2026-05"}, 0),
-        ({"period": "2026-05", "index": "00"}, 0),
+        ({"period": "2026-05", "index": 0}, 0),
         ({"period": "2027-04"}, 1),
         ({"period": "2026-05", "index": 1}, 1),
         ({"period": "2026-05", "name": "age"}, 1),
@@ -184,6 +184,17 @@ def test__idaho_in_2026__either_entry_counts():
     assert warnings_for(pregnant_in("ID", **{DUE_IN: {"2026-03": 1}})) == []
 
 
+@pytest.mark.parametrize("year", ["2027", "2028"])
+def test__idaho_after_2026__the_earlier_entry_no_longer_counts(year):
+    entered = pregnant_in("ID", year, **{DUE_IN: {f"{year}-03": 1}})
+    on_axis = pregnant_in("ID", year)
+    on_axis["axes"] = [[{"name": DUE_IN, "period": f"{year}-03", "count": 2}]]
+
+    for household in (entered, on_axis):
+        [warning] = warnings_for(household)
+        assert f"came without `{MONTH}` for {year}. In Idaho" in warning
+
+
 @pytest.mark.parametrize("value", [False, None, 0, "false"])
 def test__not_pregnant__no_warning(value):
     household = pregnant_in("HI")
@@ -209,11 +220,14 @@ def test__person_without_a_state__no_warning(households):
 
 @pytest.mark.parametrize(
     "name, value",
-    [("state_code", "HI"), ("state_code_str", "HI")]
-    + [("state_fips", 15), ("state_fips", "15"), ("state_fips", "015")],
+    [("state_code", "HI"), ("state_code_str", "HI"), ("state_fips", 15)],
 )
 def test__state_in_any_form__is_read(name, value):
     assert len(warnings_for(pregnant_in(value, name=name))) == 1
+
+
+def test__text_that_is_no_state_code__no_warning():
+    assert warnings_for(pregnant_in("0HI", name="state_code")) == []
 
 
 @pytest.mark.parametrize(
