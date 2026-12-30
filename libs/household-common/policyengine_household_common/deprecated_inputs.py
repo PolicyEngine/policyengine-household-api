@@ -144,10 +144,22 @@ def drop_deprecated_inputs(
     )
 
 
+def is_ignored_name(variable_name: str, system) -> bool:
+    """Return whether a name that ``system`` lacks is dropped with a warning.
+
+    Only the US model ever had the replaced names. Anywhere else they stay an
+    error, like any other unknown name.
+    """
+    return variable_name in DEPRECATED_VARIABLES or (
+        variable_name in REPLACED_VARIABLES
+        and "state_fips" in getattr(system, "variables", {})
+    )
+
+
 def _hint(variable_name: str, entity_plural: str, system) -> str | None:
     """Return the hint for a name to drop, or None for a name to keep."""
     hint = REPLACED_VARIABLES.get(variable_name)
-    if hint is None or system is None:
+    if hint is None or not is_ignored_name(variable_name, system):
         return DEPRECATED_VARIABLES.get(variable_name)
     variable = system.variables.get(variable_name)
     # The Alameda name still exists, but on each person and not on the unit.

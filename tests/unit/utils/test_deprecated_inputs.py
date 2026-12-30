@@ -18,6 +18,7 @@ from policyengine_household_common.deprecated_inputs import (
     DeprecatedInputsResult,
     DeprecatedVariableWarning,
     drop_deprecated_inputs,
+    is_ignored_name,
 )
 
 ALAMEDA = "ca_ala_general_assistance_personal_property_eligible"
@@ -46,8 +47,10 @@ def model_with(places):
     )
 
 
-OLD_MODEL = model_with({**OLD_PLACES, "age": "people"})
-NEW_MODEL = model_with({ALAMEDA: "people", "age": "people"})
+US = {"age": "people", "state_fips": "households"}
+OLD_MODEL = model_with({**OLD_PLACES, **US})
+NEW_MODEL = model_with({ALAMEDA: "people", **US})
+UK_MODEL = model_with({"age": "people"})
 
 
 def household_with(name, place, value=None, period="2026", axes=None):
@@ -89,6 +92,17 @@ class TestReplacedVariables:
         ]
         [warning] = result.warnings
         assert "axes[0][0].name" in warning.message
+
+    @pytest.mark.parametrize("name, place", OLD_PLACES.items())
+    def test__other_country__leaves_the_name_to_validation(self, name, place):
+        household = household_with(name, place)
+
+        result = drop_deprecated_inputs(household, UK_MODEL)
+
+        assert result.household == household
+        assert result.warnings == []
+        assert not is_ignored_name(name, UK_MODEL)
+        assert is_ignored_name(name, NEW_MODEL)
 
     def test__name_that_moved_to_people__stays_on_a_person(self):
         household = household_with(ALAMEDA, "people")

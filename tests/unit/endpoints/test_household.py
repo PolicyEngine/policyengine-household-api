@@ -364,6 +364,27 @@ class TestCalculateEndpoint:
             is_warned = any(f"`{name}` on" in w for w in payload["warnings"])
             assert is_dropped == is_warned
 
+    def test__old_us_name__stays_an_error_in_the_uk(self, client):
+        household = {
+            "people": {
+                "you": {
+                    "age": {"2026": 40},
+                    "wa_apple_health_group": {"2026": None},
+                }
+            }
+        }
+
+        response = client.post(
+            "/uk/calculate",
+            json={"household": household},
+            headers=self.auth_headers,
+        )
+
+        assert response.status_code == 400
+        assert (
+            "`wa_apple_health_group`" in json.loads(response.data)["message"]
+        )
+
     def test__plain_request__has_the_same_keys_as_ever(self, client):
         response = client.post(
             "/us/calculate",

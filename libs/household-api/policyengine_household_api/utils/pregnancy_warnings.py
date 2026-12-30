@@ -24,6 +24,8 @@ class PregnancyRule:
     # Any one of these gives the month of the pregnancy.
     entries: tuple[str, ...] = (_MONTH,)
     also_reads: tuple[str, ...] = ()
+    # Entries of an earlier rule that still count in part of the first year.
+    earlier_entries: tuple[str, ...] = ()
     note: str = ""
     # The first calendar year of the rule, which lasts until the state's next.
     first_year: int = 0
@@ -51,6 +53,7 @@ PREGNANCY_RULES = (
         16,
         "Idaho",
         also_reads=("id_tafi_medically_unable_to_work",),
+        earlier_entries=("id_tafi_months_until_due",),
         note=" Before July 2026, `id_tafi_months_until_due` counts instead.",
         first_year=2026,
     ),
@@ -82,7 +85,7 @@ PREGNANCY_RULES = (
 def detect_pregnancy_warnings(
     household: dict, system, country_id: str, model_version: str | None
 ) -> list[str]:
-    """Return one warning for each pregnant person whose state lacks an entry.
+    """Return one warning for each pregnant person and rule without an entry.
 
     ``household`` has passed the endpoint's checks. ``system`` is the running
     model, which has to know the names that the warning gives.
@@ -99,19 +102,19 @@ def detect_pregnancy_warnings(
             for year, value in _by_year(variables.get("is_pregnant"))
             if str(value).strip().lower() in ("true", "1", "1.0")
         }
-        missing = []
+        missing: dict[PregnancyRule, list[str]] = {}
         for year in sorted(years):
             rule = _rule(_state(household, person, year), int(year), system)
             if rule is not None and not any(
                 year in dict(_by_year(variables.get(name)))
                 or (name, year, str(index)) in axes
-                for name in rule.entries
+                for name in rule.entries + rule.earlier_entries
             ):
-                missing.append((year, rule))
-        if missing:
-            last_rule = missing[-1][1]
-            years = [y for y, rule in missing if rule.code == last_rule.code]
-            warnings.append(_message(person, years, last_rule))
+                missing.setdefault(rule, []).append(year)
+        warnings += [
+            _message(person, rule_years, rule)
+            for rule, rule_years in missing.items()
+        ]
     return warnings
 
 
@@ -129,6 +132,8 @@ def _message(person: str, years: list[str], rule: PregnancyRule) -> str:
 
 def _rule(state, year: int, system) -> PregnancyRule | None:
     """Return the state's rule in a year. A state is given by code or FIPS."""
+    if isinstance(state, str):
+        state = state.strip().lstrip("0")
     rules = [
         rule
         for rule in PREGNANCY_RULES
@@ -172,7 +177,11 @@ def _by_year(period_map) -> list[tuple[str, object]]:
 def _axis_targets(household: dict) -> list[tuple]:
     """Return the variable, year and place in its group that each axis sets."""
     return [
-        (axis["name"], match.group(), str(axis.get("index") or 0))
+        (
+            axis["name"],
+            match.group(),
+            str(axis.get("index") or 0).lstrip("0") or "0",
+        )
         for entry in household.get("axes") or []
         for axis in (entry if isinstance(entry, list) else [entry])
         if (match := re.search(r"\d{4}", str(axis.get("period"))))

@@ -121,6 +121,7 @@ def test__null_month__counts_as_missing():
     "axis, count",
     [
         ({"period": "2026-05"}, 0),
+        ({"period": "2026-05", "index": "00"}, 0),
         ({"period": "2027-04"}, 1),
         ({"period": "2026-05", "index": 1}, 1),
         ({"period": "2026-05", "name": "age"}, 1),
@@ -144,18 +145,43 @@ def test__two_people__only_the_one_without_a_month_is_named():
     assert "on `people/ann` came without" in warning
 
 
-@pytest.mark.parametrize("state", ["HI", "ID"])
-def test__several_years__share_one_warning(state):
-    household = pregnant_in(state)
-    every_year = ["2027", "2026", "2025"]
-    household["people"]["you"]["is_pregnant"] = dict.fromkeys(every_year, True)
-    household["households"]["home"]["state_name"] = dict.fromkeys(
-        every_year, state
+@pytest.mark.parametrize(
+    "states, expected",
+    [
+        ("HI HI HI", [f"`{MONTH}` for 2025, 2026, 2027. In Hawaii"]),
+        (
+            "ID ID ID",
+            [
+                f"`{DUE_IN}` for 2025. In Idaho",
+                f"`{MONTH}` for 2026, 2027. In Idaho",
+            ],
+        ),
+        (
+            "UT HI ND",
+            [
+                "`ut_fep_verified_due_date` for 2025. In Utah",
+                f"`{MONTH}` for 2026. In Hawaii",
+            ],
+        ),
+    ],
+)
+def test__several_years__one_warning_for_each_rule(states, expected):
+    household = pregnant_in("HI")
+    years = ["2025", "2026", "2027"]
+    household["people"]["you"]["is_pregnant"] = dict.fromkeys(years, True)
+    household["households"]["home"]["state_name"] = dict(
+        zip(years, states.split())
     )
 
-    [warning] = warnings_for(household)
+    warnings = warnings_for(household)
 
-    assert f"without `{MONTH}` for 2025, 2026, 2027." in warning
+    assert len(warnings) == len(expected)
+    for warning, text in zip(warnings, expected):
+        assert f"without {text}" in warning
+
+
+def test__idaho_in_2026__either_entry_counts():
+    assert warnings_for(pregnant_in("ID", **{DUE_IN: {"2026-03": 1}})) == []
 
 
 @pytest.mark.parametrize("value", [False, None, 0, "false"])
@@ -184,7 +210,7 @@ def test__person_without_a_state__no_warning(households):
 @pytest.mark.parametrize(
     "name, value",
     [("state_code", "HI"), ("state_code_str", "HI")]
-    + [("state_fips", 15), ("state_fips", "15")],
+    + [("state_fips", 15), ("state_fips", "15"), ("state_fips", "015")],
 )
 def test__state_in_any_form__is_read(name, value):
     assert len(warnings_for(pregnant_in(value, name=name))) == 1

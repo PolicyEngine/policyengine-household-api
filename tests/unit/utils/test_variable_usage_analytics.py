@@ -21,6 +21,9 @@ def fake_system():
             "state_code_str": SimpleNamespace(
                 entity=SimpleNamespace(key="household", plural="households")
             ),
+            "state_fips": SimpleNamespace(
+                entity=SimpleNamespace(key="household", plural="households")
+            ),
         },
         entities=[
             SimpleNamespace(key="person", plural="people"),
@@ -132,6 +135,7 @@ class TestExtractVariableUsage:
             "people": {
                 "you": {
                     "medical_out_of_pocket_expenses": {"2026": 100},
+                    "wa_apple_health_group": {"2026": None},
                     "definitely_not_a_variable": {"2026": 1},
                 }
             }
@@ -149,6 +153,11 @@ class TestExtractVariableUsage:
             ].availability_status
             == "deprecated_allowlisted"
         )
+        assert [
+            summary.availability_status
+            for (name, *_), summary in summaries.items()
+            if name == "wa_apple_health_group"
+        ] == ["deprecated_allowlisted"]
         assert (
             summaries[
                 ("definitely_not_a_variable", "person", "household_input")
