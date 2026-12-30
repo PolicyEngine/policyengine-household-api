@@ -174,6 +174,28 @@ Output keys are echoed back exactly as you sent them. Input keys are
 preserved unchanged; the year-to-month split happens internally and never
 shows up in the response.
 
+## Old variable names
+
+A new model version can rename a variable, move it to another entity or drop
+it. The API then answers a request that holds the old name with a warning
+instead of an error:
+
+- A name with a clear successor is read as the new one. A result asked for
+  with `null` is returned under the new name and under the old one.
+- A name without one is ignored.
+- If the request holds both names, the new one wins.
+
+The list is in `policyengine_household_common/deprecated_inputs.py`. An entry
+applies only where the running model no longer has the old name.
+
+## Cash aid for a pregnancy alone
+
+Ten states pay cash aid for a pregnancy alone only near the birth. There
+`is_pregnant` is not enough, and the API returns a warning that names the
+missing entry. Most of these states read `current_pregnancy_month`. Send it
+with a month key for each month (`{"2026-05": 7}`): a year key counts as a
+total and is divided by 12.
+
 ## Development rules
 
 1. Every endpoint should return a JSON object with at least a "status" and "message" field.

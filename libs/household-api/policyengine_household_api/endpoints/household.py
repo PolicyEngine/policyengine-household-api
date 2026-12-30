@@ -20,11 +20,15 @@ from policyengine_household_common.models.household import (
 from policyengine_household_common.observability.segments import SegmentName
 from policyengine_household_common.deprecated_inputs import (
     drop_deprecated_inputs,
+    restore_old_names,
 )
 from policyengine_household_common.household_text import (
     check_household_depth,
 )
 from policyengine_household_api.utils.number_inputs import read_number_inputs
+from policyengine_household_api.utils.pregnancy_warnings import (
+    detect_pregnancy_warnings,
+)
 from policyengine_household_api.utils.variable_validation import (
     validate_household_variables,
 )
@@ -195,9 +199,12 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
 
     # Strip deprecated inputs from a copy before period validation so
     # partners who still pass removed/renamed variables get a warning +
-    # working response instead of a `VariableNotFoundError` HTTP 500.
+    # working response instead of a `VariableNotFoundError` HTTP 500. A name
+    # with a clear successor in the running model is read as that one.
     with segment(SegmentName.DEPRECATED_INPUT_FILTER):
-        deprecated_inputs = drop_deprecated_inputs(household_json)
+        deprecated_inputs = drop_deprecated_inputs(
+            household_json, country.tax_benefit_system
+        )
     household_json = deprecated_inputs.household
     deprecation_warnings = deprecated_inputs.warnings
     set_attribute(
@@ -232,6 +239,15 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
         )
     set_attribute("period_warning_count", len(period_warnings))
 
+    # Ten states pay cash aid for a pregnancy alone only near the birth. Say
+    # so when the request leaves out the month that their rules read.
+    pregnancy_warnings = detect_pregnancy_warnings(
+        household_json,
+        country.tax_benefit_system,
+        country_id,
+        country.policyengine_bundle.get("model_version"),
+    )
+
     # Check policy periods after household validation so clients still receive
     # the more specific household error first when both inputs are invalid.
     # calculate() itself re-validates via _cast_reform_values, so callers that
@@ -262,6 +278,8 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
             status=500,
         )
 
+    result = restore_old_names(result, deprecated_inputs.old_names)
+
     response_body = dict(
         status="ok",
         message=None,
@@ -269,8 +287,13 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
         policyengine_bundle=dict(country.policyengine_bundle),
     )
 
-    warning_messages = [w.message for w in deprecation_warnings] + [
-        w.message for w in period_warnings
+    warning_messages = [
+        w.message
+        for w in [
+            *deprecation_warnings,
+            *period_warnings,
+            *pregnancy_warnings,
+        ]
     ]
     if warning_messages:
         # Serialize to strings on the wire; the structured dataclasses

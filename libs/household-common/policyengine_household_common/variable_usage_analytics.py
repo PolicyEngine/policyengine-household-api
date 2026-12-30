@@ -14,6 +14,7 @@ from policyengine_household_common.models.analytics import (
 )
 from policyengine_household_common.deprecated_inputs import (
     DEPRECATED_VARIABLES,
+    replaced_name,
 )
 from policyengine_household_common.household import VARIABLE_BLACKLIST
 
@@ -244,7 +245,9 @@ def _to_summary(
     variable = getattr(system, "variables", {}).get(accumulator.variable_name)
     if variable is not None:
         availability_status = AvailabilityStatus.SUPPORTED
-    elif accumulator.variable_name in DEPRECATED_VARIABLES:
+    elif accumulator.variable_name in DEPRECATED_VARIABLES or replaced_name(
+        accumulator.variable_name, system
+    ):
         availability_status = AvailabilityStatus.DEPRECATED_ALLOWLISTED
     else:
         availability_status = AvailabilityStatus.UNSUPPORTED

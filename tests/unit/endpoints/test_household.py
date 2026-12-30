@@ -305,6 +305,184 @@ class TestCalculateEndpoint:
             for w in payload["warnings"]
         )
 
+    @pytest.mark.parametrize("value", [None, True])
+    def test__nine_replaced_names__give_warnings_not_errors(
+        self, client, value
+    ):
+        """Names that policyengine-us dropped by 2.299.4 don't stop a request.
+
+        A result asked for under a name with a successor stands in its old
+        place as well.
+        """
+        renamed = {
+            "la_school_readiness_credit_refundable": (
+                "la_refundable_school_readiness_credit"
+            ),
+            "la_school_readiness_credit_non_refundable": (
+                "la_non_refundable_school_readiness_credit"
+            ),
+        }
+        on_unit = {
+            "has_co_denver_dhs_elderly_disabled",
+            "ca_ala_general_assistance_personal_property_eligible",
+        }
+        ignored_on_person = {
+            "or_healthier_oregon_group",
+            "wa_apple_health_group",
+            "msp_payment_was_allocated",
+        }
+        ignored_on_tax_unit = {
+            "la_school_readiness_credit",
+            "la_school_readiness_credit_refundable_eligible",
+        }
+
+        def asked(names):
+            return {name: {"2026": value} for name in names}
+
+        household = {
+            "people": {
+                "you": {"age": {"2026": 40}} | asked(ignored_on_person)
+            },
+            "tax_units": {
+                "tax_unit": {"members": ["you"], "ctc": {"2026": None}}
+                | asked([*renamed, *ignored_on_tax_unit])
+            },
+            "spm_units": {"spm_unit": {"members": ["you"]} | asked(on_unit)},
+            "households": {
+                "household": {
+                    "members": ["you"],
+                    "state_name": {"2026": "LA"},
+                }
+            },
+        }
+
+        response = client.post(
+            "/us/calculate",
+            json={"household": household},
+            headers=self.auth_headers,
+        )
+
+        assert response.status_code == 200
+        payload = json.loads(response.data)
+        assert len(payload["warnings"]) == 9
+        assert all("deprecated" in w for w in payload["warnings"])
+        tax_unit = payload["result"]["tax_units"]["tax_unit"]
+        assert tax_unit["ctc"]["2026"] is not None
+        for old_name, new_name in renamed.items():
+            assert tax_unit[old_name]["2026"] is not None
+            assert tax_unit[old_name] == tax_unit[new_name]
+        for name in on_unit:
+            result = payload["result"]["spm_units"]["spm_unit"][name]["2026"]
+            assert result is not None
+        assert not ignored_on_tax_unit & tax_unit.keys()
+        assert (
+            not ignored_on_person & payload["result"]["people"]["you"].keys()
+        )
+
+    def test__replaced_axis__is_read_as_the_new_name(self, client):
+        household = {
+            "people": {"you": {"age": {"2026": 40}}},
+            "tax_units": {
+                "tax_unit": {
+                    "members": ["you"],
+                    "la_school_readiness_credit_refundable": {"2026": None},
+                }
+            },
+            "households": {
+                "household": {
+                    "members": ["you"],
+                    "state_name": {"2026": "LA"},
+                }
+            },
+            "axes": [
+                [
+                    {
+                        "name": "la_school_readiness_credit_refundable",
+                        "period": "2026",
+                        "min": 0,
+                        "max": 100,
+                        "count": 3,
+                    }
+                ]
+            ],
+        }
+
+        response = client.post(
+            "/us/calculate",
+            json={"household": household},
+            headers=self.auth_headers,
+        )
+
+        assert response.status_code == 200
+        payload = json.loads(response.data)
+        assert payload["result"]["tax_units"]["tax_unit"][
+            "la_school_readiness_credit_refundable"
+        ] == {"2026": [0, 50, 100]}
+        assert len(payload["warnings"]) == 2
+
+    def test__replaced_name_in_a_place_it_never_had__returns_400(self, client):
+        household = {
+            **valid_household_requesting_ctc_calculation,
+            "people": {
+                "you": {
+                    "age": {"2024": 40},
+                    "la_school_readiness_credit": {"2024": None},
+                }
+            },
+        }
+
+        response = client.post(
+            "/us/calculate",
+            json={"household": household},
+            headers=self.auth_headers,
+        )
+
+        assert response.status_code == 400
+        [error] = json.loads(response.data)["errors"]
+        assert "`la_school_readiness_credit` on `people/you`" in error
+
+    def test__pregnancy_without_its_month__only_adds_a_warning(self, client):
+        def post(**entries):
+            household = {
+                "people": {
+                    "you": {
+                        "age": {"2026": 28},
+                        "is_pregnant": {"2026": True},
+                        **entries,
+                    }
+                },
+                "spm_units": {
+                    "spm_unit": {"members": ["you"], "tanf": {"2026": None}}
+                },
+                "households": {
+                    "household": {
+                        "members": ["you"],
+                        "state_name": {"2026": "HI"},
+                    }
+                },
+            }
+            response = client.post(
+                "/us/calculate",
+                json={"household": household},
+                headers=self.auth_headers,
+            )
+            assert response.status_code == 200
+            return json.loads(response.data)
+
+        without = post()
+        # Month 0 is what the model reads when no month is given.
+        month_zero = post(current_pregnancy_month={"2026-01": 0})
+
+        [warning] = without["warnings"]
+        assert "`is_pregnant` on `people/you` came without" in warning
+        assert "Hawaii pays cash aid for a pregnancy alone" in warning
+        assert not any(
+            "is_pregnant" in w for w in month_zero.get("warnings", [])
+        )
+        assert (
+            without["result"]["spm_units"] == month_zero["result"]["spm_units"]
+        )
+
     def test__unknown_input_variable__returns_400_with_errors(self, client):
         household = {
             **valid_household_requesting_ctc_calculation,

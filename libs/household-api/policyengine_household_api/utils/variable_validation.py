@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 from policyengine_household_common.deprecated_inputs import (
     DEPRECATED_VARIABLES,
+    replaced_name,
+    replaced_variable,
 )
 from policyengine_household_common.household import VARIABLE_BLACKLIST
 
@@ -46,7 +48,9 @@ def validate_household_variables(
 
     A variable is accepted when it exists in the active tax-benefit
     system or is explicitly listed in the deprecated-variable allowlist.
-    Deprecated variables are filtered out later with a warning.
+    So is a name that the active system no longer has, in the place where an
+    earlier version had it (``REPLACED_VARIABLES``). Those names are dropped
+    or read as their successors later, with a warning.
     """
     if not isinstance(household, dict):
         return []
@@ -64,7 +68,9 @@ def validate_household_variables(
                     continue
                 if not isinstance(period_map, dict):
                     continue
-                if _is_available_variable(variable_name, system):
+                if _is_available_variable(
+                    variable_name, system
+                ) or replaced_variable(variable_name, entity_plural, system):
                     continue
                 errors.append(
                     HouseholdVariableValidationError(
@@ -76,7 +82,9 @@ def validate_household_variables(
                 )
 
     for location, variable_name in _walk_axis_variable_names(household):
-        if _is_available_variable(variable_name, system):
+        if _is_available_variable(variable_name, system) or replaced_name(
+            variable_name, system
+        ):
             continue
         errors.append(
             HouseholdVariableValidationError(
