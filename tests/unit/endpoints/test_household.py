@@ -381,9 +381,8 @@ class TestCalculateEndpoint:
         )
 
         assert response.status_code == 400
-        assert (
-            "`wa_apple_health_group`" in json.loads(response.data)["message"]
-        )
+        [error] = json.loads(response.data)["errors"]
+        assert "`wa_apple_health_group`" in str(error)
 
     def test__plain_request__has_the_same_keys_as_ever(self, client):
         response = client.post(
