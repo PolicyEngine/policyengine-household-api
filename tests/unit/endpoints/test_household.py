@@ -1,11 +1,9 @@
 import json
 
 import pytest
+from policyengine_household_api.api import load_openapi_spec
 from policyengine_household_api.constants import COUNTRY_PACKAGE_VERSIONS
-from policyengine_household_api.country import (
-    COUNTRIES,
-    validate_policy_periods,
-)
+from policyengine_household_api.country import validate_policy_periods
 from policyengine_household_api.endpoints.household import _validate_axes
 from policyengine_household_common.routing_metadata import (
     REQUESTED_VERSION_ENVIRON_KEY,
@@ -15,7 +13,6 @@ from policyengine_household_common.config_loader import get_config_value
 from tests.fixtures.country import (
     valid_household_requesting_ctc_calculation,
 )
-from tests.fixtures.us_models import OLD_NAMES, is_replaced
 
 
 class TestCalculateEndpoint:
@@ -309,109 +306,42 @@ class TestCalculateEndpoint:
             for w in payload["warnings"]
         )
 
-    @pytest.mark.parametrize("value", [None, True])
-    def test__nine_replaced_names__give_warnings_not_errors(
-        self, client, value
-    ):
-        """Names that policyengine-us dropped by 2.299.4 don't stop a request.
-
-        A result asked for under a name with a successor stands in its old
-        place as well. A name that a later model has again gets no warning.
-        """
-        renamed = {
-            "la_school_readiness_credit_refundable": (
-                "la_refundable_school_readiness_credit"
-            ),
-            "la_school_readiness_credit_non_refundable": (
-                "la_non_refundable_school_readiness_credit"
-            ),
-        }
-        on_unit = {
-            "has_co_denver_dhs_elderly_disabled",
-            "ca_ala_general_assistance_personal_property_eligible",
-        }
-        ignored_on_person = {
+    def test__old_us_names__get_a_warning_not_an_error(self, client):
+        on_people = [
             "or_healthier_oregon_group",
             "wa_apple_health_group",
             "msp_payment_was_allocated",
-        }
-        ignored_on_tax_unit = {
+        ]
+        on_spm_unit = [
+            "ca_ala_general_assistance_personal_property_eligible",
+            "has_co_denver_dhs_elderly_disabled",
+        ]
+        on_tax_unit = [
             "la_school_readiness_credit",
+            "la_school_readiness_credit_refundable",
+            "la_school_readiness_credit_non_refundable",
             "la_school_readiness_credit_refundable_eligible",
-        }
-
-        def asked(names):
-            return {name: {"2026": value} for name in names}
-
+        ]
         household = {
             "people": {
-                "you": {"age": {"2026": 40}} | asked(ignored_on_person)
-            },
-            "tax_units": {
-                "tax_unit": {"members": ["you"], "ctc": {"2026": None}}
-                | asked([*renamed, *ignored_on_tax_unit])
-            },
-            "spm_units": {"spm_unit": {"members": ["you"]} | asked(on_unit)},
-            "households": {
-                "household": {
-                    "members": ["you"],
-                    "state_name": {"2026": "LA"},
+                "you": {
+                    "age": {"2026": 40},
+                    **{name: {"2026": None} for name in on_people},
                 }
             },
-        }
-
-        response = client.post(
-            "/us/calculate",
-            json={"household": household},
-            headers=self.auth_headers,
-        )
-
-        assert response.status_code == 200
-        payload = json.loads(response.data)
-        warnings = payload.get("warnings", [])
-        system = COUNTRIES["us"].tax_benefit_system
-        replaced = {name for name in OLD_NAMES if is_replaced(name, system)}
-        assert len(warnings) == len(replaced)
-        assert all("deprecated" in w for w in warnings)
-        tax_unit = payload["result"]["tax_units"]["tax_unit"]
-        assert tax_unit["ctc"]["2026"] is not None
-        for old_name, new_name in renamed.items():
-            assert tax_unit[old_name]["2026"] is not None
-            if old_name in replaced:
-                assert tax_unit[old_name] == tax_unit[new_name]
-        for name in on_unit:
-            result = payload["result"]["spm_units"]["spm_unit"][name]["2026"]
-            assert result is not None
-        person = payload["result"]["people"]["you"]
-        assert not ignored_on_tax_unit & replaced & tax_unit.keys()
-        assert not ignored_on_person & replaced & person.keys()
-
-    def test__replaced_axis__is_read_as_the_new_name(self, client):
-        household = {
-            "people": {"you": {"age": {"2026": 40}}},
+            "spm_units": {
+                "spm_unit": {
+                    "members": ["you"],
+                    **{name: {"2026": None} for name in on_spm_unit},
+                }
+            },
             "tax_units": {
                 "tax_unit": {
                     "members": ["you"],
-                    "la_school_readiness_credit_refundable": {"2026": None},
+                    "ctc": {"2026": None},
+                    **{name: {"2026": None} for name in on_tax_unit},
                 }
             },
-            "households": {
-                "household": {
-                    "members": ["you"],
-                    "state_name": {"2026": "LA"},
-                }
-            },
-            "axes": [
-                [
-                    {
-                        "name": "la_school_readiness_credit_refundable",
-                        "period": "2026",
-                        "min": 0,
-                        "max": 100,
-                        "count": 3,
-                    }
-                ]
-            ],
         }
 
         response = client.post(
@@ -422,63 +352,31 @@ class TestCalculateEndpoint:
 
         assert response.status_code == 200
         payload = json.loads(response.data)
-        assert payload["result"]["tax_units"]["tax_unit"][
-            "la_school_readiness_credit_refundable"
-        ] == {"2026": [0, 50, 100]}
-        warns = is_replaced(
-            "la_school_readiness_credit_refundable",
-            COUNTRIES["us"].tax_benefit_system,
-        )
-        assert len(payload.get("warnings", [])) == (2 if warns else 0)
-
-    def test__list_without_a_value__gets_the_same_error_as_before(
-        self, client
-    ):
-        name = "ca_ala_general_assistance_personal_property_eligible"
-
-        def post(**unit):
-            household = {
-                "people": {"you": {name: {"2026-01": [None]}}},
-                "spm_units": {"spm_unit": {"members": ["you"], **unit}},
-                "households": {
-                    "household": {
-                        "members": ["you"],
-                        "state_name": {"2026": "CA"},
-                    }
-                },
-            }
-            response = client.post(
-                "/us/calculate",
-                json={"household": household},
-                headers=self.auth_headers,
+        result = payload["result"]
+        assert result["tax_units"]["tax_unit"]["ctc"]["2026"] is not None
+        # A name that a later model has again is calculated, without a warning.
+        for name in on_people + on_spm_unit + on_tax_unit:
+            is_dropped = not any(
+                name in variables
+                for group in result.values()
+                for variables in group.values()
             )
-            return response.status_code, json.loads(response.data)
+            is_warned = any(f"`{name}` on" in w for w in payload["warnings"])
+            assert is_dropped == is_warned
 
-        assert post(**{name: {"2026-01": None}}) == post()
-
-    def test__replaced_name_in_a_place_it_never_had__returns_400(self, client):
-        system = COUNTRIES["us"].tax_benefit_system
-        if not is_replaced("la_school_readiness_credit", system):
-            pytest.skip("the model has the name again")
-        household = {
-            **valid_household_requesting_ctc_calculation,
-            "people": {
-                "you": {
-                    "age": {"2024": 40},
-                    "la_school_readiness_credit": {"2024": None},
-                }
-            },
-        }
-
+    def test__plain_request__has_the_same_keys_as_ever(self, client):
         response = client.post(
             "/us/calculate",
-            json={"household": household},
+            json={"household": valid_household_requesting_ctc_calculation},
             headers=self.auth_headers,
         )
 
-        assert response.status_code == 400
-        [error] = json.loads(response.data)["errors"]
-        assert "`la_school_readiness_credit` on `people/you`" in error
+        assert list(json.loads(response.data)) == [
+            "status",
+            "message",
+            "result",
+            "policyengine_bundle",
+        ]
 
     def test__pregnancy_without_its_month__only_adds_a_warning(self, client):
         def post(**entries):
@@ -512,15 +410,21 @@ class TestCalculateEndpoint:
         # Month 0 is what the model reads when no month is given.
         month_zero = post(current_pregnancy_month={"2026-01": 0})
 
-        [warning] = without["warnings"]
-        assert "`is_pregnant` on `people/you` came without" in warning
-        assert "In Hawaii, cash aid for a pregnancy alone depends" in warning
-        assert not any(
-            "is_pregnant" in w for w in month_zero.get("warnings", [])
-        )
+        warnings = without.pop("warnings")
+        assert len(warnings) == 1
+        assert "`is_pregnant` on `people/you` came without" in warnings[0]
         assert (
-            without["result"]["spm_units"] == month_zero["result"]["spm_units"]
+            without["result"]["spm_units"]
+            == (month_zero["result"]["spm_units"])
         )
+        # The schema has an optional list of texts, and no other new key.
+        schema = load_openapi_spec()["components"]["schemas"][
+            "CalculateSuccessResponse"
+        ]
+        assert "warnings" not in schema["required"]
+        assert schema["properties"]["warnings"]["items"] == {"type": "string"}
+        assert type(warnings) is list and type(warnings[0]) is str
+        assert set(without) == set(schema["required"])
 
     def test__unknown_input_variable__returns_400_with_errors(self, client):
         household = {

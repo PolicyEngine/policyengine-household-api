@@ -174,38 +174,13 @@ Output keys are echoed back exactly as you sent them. Input keys are
 preserved unchanged; the year-to-month split happens internally and never
 shows up in the response.
 
-## Old variable names
+## Warnings
 
-A new model version can rename a variable, move it to another entity or drop
-it. The API then answers a request that holds the old name with a warning
-instead of an error:
-
-- A name with a clear successor is read as the new one. A result asked for
-  with `null` is returned under the new name and under the old one.
-- A name without one is ignored.
-- If the request has an entry under both names for the same period, the new
-  one wins.
-
-Two names moved from the SPM unit to each person:
-
-- `has_co_denver_dhs_elderly_disabled` is now
-  `is_co_denver_dhs_elderly_disabled`. A yes for a unit of several people is
-  ignored, because it doesn't say which person it means.
-- `ca_ala_general_assistance_personal_property_eligible` kept its name. On the
-  unit, the result is a yes only if it is a yes for every person. A result for
-  a year is the answer for December, as in the older model.
-
-The list is in `policyengine_household_common/deprecated_inputs.py`. An entry
-applies only where the running model no longer has the old name in its old
-place.
-
-## Cash aid for a pregnancy alone
-
-In ten states, cash aid for a pregnancy alone depends on the month of the
-pregnancy. There `is_pregnant` is not enough, and the API returns a warning
-that names the missing entry. Most of these states read
-`current_pregnancy_month`. Send it with a key for each month, such as
-`2026-05`.
+The API has a list of old variable names. If the running model no longer has
+one of them, the calculation leaves it out, and `warnings` says what to use
+instead. `warnings` also says when `is_pregnant` came without the month of the
+pregnancy in one of the ten US states where cash aid for a pregnancy alone
+depends on it.
 
 ## Development rules
 

@@ -1,2 +1,2 @@
-Requests that hold one of nine variable names the US model replaced by 2.299.4 get a warning instead of an error. Names with a clear successor are read as the new name, and their results are returned under both. A yes under `has_co_denver_dhs_elderly_disabled` for a unit of several people is ignored, because it doesn't say which person it means. `ca_ala_general_assistance_personal_property_eligible` keeps its name and moves from the SPM unit to each person.
-A warning says when a request has `is_pregnant` without the month of the pregnancy (in Utah, the due date) in a state where cash aid for a pregnancy alone depends on it.
+Warn when a request has `is_pregnant` without the month of the pregnancy in a US state where cash aid for a pregnancy alone depends on it.
+Ignore nine variable names that the US model replaced by 2.299.4, with a warning that says what to use instead of an error.

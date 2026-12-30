@@ -583,7 +583,7 @@ components:
           $ref: "#/components/schemas/PolicyEngineBundle"
         warnings:
           type: array
-          description: Non-fatal request warnings, such as deprecated variable names, surprising period shapes or a pregnancy without the month that a state's rule for cash aid reads.
+          description: Non-fatal request warnings, such as deprecated variable inputs, surprising period shapes or a pregnancy without its month.
           items:
             type: string
     CalculationResult:

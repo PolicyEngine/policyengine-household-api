@@ -20,7 +20,6 @@ from policyengine_household_common.models.household import (
 from policyengine_household_common.observability.segments import SegmentName
 from policyengine_household_common.deprecated_inputs import (
     drop_deprecated_inputs,
-    restore_old_names,
 )
 from policyengine_household_common.household_text import (
     check_household_depth,
@@ -199,8 +198,7 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
 
     # Strip deprecated inputs from a copy before period validation so
     # partners who still pass removed/renamed variables get a warning +
-    # working response instead of a `VariableNotFoundError` HTTP 500. A name
-    # with a clear successor in the running model is read as that one.
+    # working response instead of a `VariableNotFoundError` HTTP 500.
     with segment(SegmentName.DEPRECATED_INPUT_FILTER):
         deprecated_inputs = drop_deprecated_inputs(
             household_json, country.tax_benefit_system
@@ -238,9 +236,6 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
             country.tax_benefit_system,
         )
     set_attribute("period_warning_count", len(period_warnings))
-
-    # In ten states, cash aid for a pregnancy alone depends on the month of the
-    # pregnancy. Say so when the request leaves that month out.
     pregnancy_warnings = detect_pregnancy_warnings(
         household_json,
         country.tax_benefit_system,
@@ -278,8 +273,6 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
             status=500,
         )
 
-    result = restore_old_names(result, deprecated_inputs.old_names)
-
     response_body = dict(
         status="ok",
         message=None,
@@ -288,12 +281,9 @@ def get_calculate(country_id: str, add_missing: bool = False) -> Response:
     )
 
     warning_messages = [
-        w.message
-        for w in [
-            *deprecation_warnings,
-            *period_warnings,
-            *pregnancy_warnings,
-        ]
+        *(w.message for w in deprecation_warnings),
+        *(w.message for w in period_warnings),
+        *pregnancy_warnings,
     ]
     if warning_messages:
         # Serialize to strings on the wire; the structured dataclasses
