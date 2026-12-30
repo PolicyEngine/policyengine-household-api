@@ -209,13 +209,29 @@ def test__not_pregnant__no_warning(value):
         None,
         {"home": {"members": ["you"]}},
         {"home": {"members": ["you"], "state_name": {"2025": "HI"}}},
-        {"another home": {"members": ["ann"], "state_name": {"2026": "HI"}}},
+        {
+            "home": {"members": ["you"]},
+            "another home": {
+                "members": ["ann"],
+                "state_name": {"2026": "HI"},
+            },
+        },
     ],
 )
 def test__person_without_a_state__no_warning(households):
     household = {**pregnant_in("HI"), "households": households}
 
     assert warnings_for(household) == []
+
+
+@pytest.mark.parametrize("members", [{}, {"members": ["ann"]}])
+def test__only_household__is_everyones_home(members):
+    household = pregnant_in("HI")
+    household["households"] = {
+        "home": {"state_name": {"2026": "HI"}, **members}
+    }
+
+    assert len(warnings_for(household)) == 1
 
 
 @pytest.mark.parametrize(

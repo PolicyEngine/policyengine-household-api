@@ -153,8 +153,10 @@ def _rule(state, year: int, system) -> PregnancyRule | None:
 
 def _state(household: dict, person: str, year: str):
     """Return the state that the request gives for a person's home."""
-    for home in (household.get("households") or {}).values():
-        if person in home.get("members", []):
+    homes = household.get("households") or {}
+    for home in homes.values():
+        # The model puts everyone into the only household of a request.
+        if len(homes) == 1 or person in home.get("members", []):
             # The order in which the model reads them.
             for name in (
                 "state_code",
