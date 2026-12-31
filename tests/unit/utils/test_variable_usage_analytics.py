@@ -21,6 +21,9 @@ def fake_system():
             "state_code_str": SimpleNamespace(
                 entity=SimpleNamespace(key="household", plural="households")
             ),
+            "state_fips": SimpleNamespace(
+                entity=SimpleNamespace(key="household", plural="households")
+            ),
         },
         entities=[
             SimpleNamespace(key="person", plural="people"),
@@ -132,6 +135,7 @@ class TestExtractVariableUsage:
             "people": {
                 "you": {
                     "medical_out_of_pocket_expenses": {"2026": 100},
+                    "wa_apple_health_group": {"2026": None},
                     "definitely_not_a_variable": {"2026": 1},
                 }
             }
@@ -149,12 +153,47 @@ class TestExtractVariableUsage:
             ].availability_status
             == "deprecated_allowlisted"
         )
+        assert [
+            summary.availability_status
+            for (name, *_), summary in summaries.items()
+            if name == "wa_apple_health_group"
+        ] == ["deprecated_allowlisted"]
         assert (
             summaries[
                 ("definitely_not_a_variable", "person", "household_input")
             ].availability_status
             == "unsupported"
         )
+
+    def test__name_on_another_entity__is_deprecated_only_in_its_old_place(
+        self,
+    ):
+        name = "ca_ala_general_assistance_personal_property_eligible"
+        system = fake_system()
+        system.variables[name] = system.variables["age"]
+        system.entities.append(
+            SimpleNamespace(key="spm_unit", plural="spm_units")
+        )
+        household = {
+            "people": {"you": {name: {"2026": None}}},
+            "spm_units": {
+                "spm_unit": {"members": ["you"], name: {"2026": None}}
+            },
+        }
+
+        summaries = extract_variable_usage(household, system)
+
+        assert [
+            (
+                summary.entity_type,
+                summary.availability_status,
+                summary.occurrence_count,
+            )
+            for summary in summaries
+        ] == [
+            ("person", "supported", 1),
+            ("spm_unit", "deprecated_allowlisted", 1),
+        ]
 
     def test__members__are_skipped(self):
         household = {

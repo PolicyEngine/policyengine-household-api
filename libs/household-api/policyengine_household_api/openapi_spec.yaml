@@ -583,7 +583,7 @@ components:
           $ref: "#/components/schemas/PolicyEngineBundle"
         warnings:
           type: array
-          description: Non-fatal request warnings, such as deprecated variable inputs or surprising period shapes.
+          description: Non-fatal request warnings, such as deprecated variable inputs, surprising period shapes or a pregnancy without its month.
           items:
             type: string
     CalculationResult:
