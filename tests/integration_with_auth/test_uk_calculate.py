@@ -14,12 +14,13 @@ from policyengine_household_api.utils import get_config_value
 from tests.data.uk_households import uk_household_single_adult_no_income
 
 # A single unemployed adult aged 25+ with no housing costs receives only
-# the Universal Credit standard allowance, so the expected value is the
-# 12-month sum of gov.dwp.universal_credit.standard_allowance.amount
-# .SINGLE_OLD, including the Universal Credit Act 2025 uplift the model
-# applies from April 2026. Recompute when a policyengine-uk bump changes
-# UC uprating.
-EXPECTED_UNIVERSAL_CREDIT_2026 = 5_079.13
+# the Universal Credit standard allowance. The model applies the 2026-27
+# rate to every month of 2026, so the expected value is 12 times the
+# published monthly rate: gov.dwp.universal_credit.standard_allowance
+# .amount.SINGLE_OLD from April 2026. Recompute if a policyengine-uk
+# update changes that rate or how it is applied over the year.
+UNIVERSAL_CREDIT_MONTHLY_RATE_2026_27 = 424.90
+EXPECTED_UNIVERSAL_CREDIT_2026 = 12 * UNIVERSAL_CREDIT_MONTHLY_RATE_2026_27
 
 
 class TestUKCalculate:

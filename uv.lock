@@ -2646,7 +2646,7 @@ requires-dist = [
     { name = "policyengine-il", specifier = "==0.1.0" },
     { name = "policyengine-ng", specifier = "==0.5.1" },
     { name = "policyengine-observability", extras = ["flask", "google"], specifier = ">=1.4.0,<2" },
-    { name = "policyengine-uk", specifier = "==2.88.18" },
+    { name = "policyengine-uk", specifier = "==3.29.3" },
     { name = "policyengine-us", specifier = "==2.299.4" },
     { name = "pydantic" },
     { name = "pyjwt", specifier = ">=2.13.0" },
@@ -2794,7 +2794,7 @@ google = [
 
 [[package]]
 name = "policyengine-uk"
-version = "2.88.18"
+version = "3.29.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "microdf-python" },
@@ -2802,9 +2802,9 @@ dependencies = [
     { name = "pydantic" },
     { name = "tables" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ca/0b/f651ab70a52f68fce3e9e3acf3d82cc98b5a29c9adc2f5640f4431cc5ae9/policyengine_uk-2.88.18.tar.gz", hash = "sha256:35b2dac76a9450d747e6f45981ad4c7ffa43c9e9f205b1ce2bfd25cc5e1920e5", size = 1187371, upload-time = "2026-05-17T14:18:22.624Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/62/db/10780235087755e42daeb2f4efeb8cc0ea7867289fde6d91b8aa3ca1aaa6/policyengine_uk-3.29.3.tar.gz", hash = "sha256:2a294c9ac9af0818ebac066379c03ff7f42322e8a80fb214e553055d2aa8812c", size = 7111174, upload-time = "2026-12-28T21:18:50.945Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fe/94/96ae35fc97cfbb1a160f737afac6d85ff04b76588b138ffc883411d1dc57/policyengine_uk-2.88.18-py3-none-any.whl", hash = "sha256:ab086392cdcd27a10601ec2bbfead4abf6ea64682a046b2c7231bb465a504a34", size = 1915114, upload-time = "2026-05-17T14:18:21.091Z" },
+    { url = "https://files.pythonhosted.org/packages/80/9b/616c9f30f767e86f451c94ccddf06523ea9838b1a5eea7f04936da5709ea/policyengine_uk-3.29.3-py3-none-any.whl", hash = "sha256:fc585f90261fa929d225bcad11e2d0c32be0517a81d2b2d529d65caa478fb4b6", size = 10027379, upload-time = "2026-12-28T21:18:48.146Z" },
 ]
 
 [[package]]
