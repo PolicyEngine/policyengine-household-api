@@ -1,3 +1,10 @@
+## [0.35.1] - 2026-12-31
+
+### Changed
+
+- Update PolicyEngine UK to 3.29.3.
+
+
 ## [0.35.0] - 2026-12-31
 
 ### Added
