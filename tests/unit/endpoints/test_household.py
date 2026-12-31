@@ -1,6 +1,7 @@
 import json
 
 import pytest
+from policyengine_household_api.api import load_openapi_spec
 from policyengine_household_api.constants import COUNTRY_PACKAGE_VERSIONS
 from policyengine_household_api.country import validate_policy_periods
 from policyengine_household_api.endpoints.household import _validate_axes
@@ -304,6 +305,186 @@ class TestCalculateEndpoint:
             "medical_out_of_pocket_expenses" in w and "axes[0][0].name" in w
             for w in payload["warnings"]
         )
+
+    def test__old_us_names__get_a_warning_not_an_error(self, client):
+        on_people = [
+            "or_healthier_oregon_group",
+            "wa_apple_health_group",
+            "msp_payment_was_allocated",
+        ]
+        on_spm_unit = [
+            "ca_ala_general_assistance_personal_property_eligible",
+            "has_co_denver_dhs_elderly_disabled",
+        ]
+        on_tax_unit = [
+            "la_school_readiness_credit",
+            "la_school_readiness_credit_refundable",
+            "la_school_readiness_credit_non_refundable",
+            "la_school_readiness_credit_refundable_eligible",
+        ]
+        household = {
+            "people": {
+                "you": {
+                    "age": {"2026": 40},
+                    **{name: {"2026": None} for name in on_people},
+                }
+            },
+            "spm_units": {
+                "spm_unit": {
+                    "members": ["you"],
+                    **{name: {"2026": None} for name in on_spm_unit},
+                }
+            },
+            "tax_units": {
+                "tax_unit": {
+                    "members": ["you"],
+                    "ctc": {"2026": None},
+                    **{name: {"2026": None} for name in on_tax_unit},
+                }
+            },
+        }
+
+        response = client.post(
+            "/us/calculate",
+            json={"household": household},
+            headers=self.auth_headers,
+        )
+
+        assert response.status_code == 200
+        payload = json.loads(response.data)
+        result = payload["result"]
+        assert result["tax_units"]["tax_unit"]["ctc"]["2026"] is not None
+        # A name that a later model has again is calculated, without a warning.
+        for name in on_people + on_spm_unit + on_tax_unit:
+            is_dropped = not any(
+                name in variables
+                for group in result.values()
+                for variables in group.values()
+            )
+            is_warned = any(f"`{name}` on" in w for w in payload["warnings"])
+            assert is_dropped == is_warned
+
+    def test__old_us_name__stays_an_error_in_the_uk(self, client):
+        household = {
+            "people": {
+                "you": {
+                    "age": {"2026": 40},
+                    "wa_apple_health_group": {"2026": None},
+                }
+            }
+        }
+
+        response = client.post(
+            "/uk/calculate",
+            json={"household": household},
+            headers=self.auth_headers,
+        )
+
+        assert response.status_code == 400
+        [error] = json.loads(response.data)["errors"]
+        assert "`wa_apple_health_group`" in str(error)
+
+    def test__plain_request__has_the_same_keys_as_ever(self, client):
+        response = client.post(
+            "/us/calculate",
+            json={"household": valid_household_requesting_ctc_calculation},
+            headers=self.auth_headers,
+        )
+
+        assert list(json.loads(response.data)) == [
+            "status",
+            "message",
+            "result",
+            "policyengine_bundle",
+        ]
+
+    def test__pregnancy_without_its_month__only_adds_a_warning(self, client):
+        def post(**entries):
+            household = {
+                "people": {
+                    "you": {
+                        "age": {"2026": 28},
+                        "is_pregnant": {"2026": True},
+                        **entries,
+                    }
+                },
+                "spm_units": {
+                    "spm_unit": {"members": ["you"], "tanf": {"2026": None}}
+                },
+                "households": {
+                    "household": {
+                        "members": ["you"],
+                        "state_name": {"2026": "HI"},
+                    }
+                },
+            }
+            response = client.post(
+                "/us/calculate",
+                json={"household": household},
+                headers=self.auth_headers,
+            )
+            assert response.status_code == 200
+            return json.loads(response.data)
+
+        without = post()
+        # Month 0 is what the model reads when no month is given.
+        month_zero = post(current_pregnancy_month={"2026-01": 0})
+
+        warnings = without.pop("warnings")
+        assert len(warnings) == 1
+        assert "`is_pregnant` on `people/you` came without" in warnings[0]
+        assert (
+            without["result"]["spm_units"]
+            == (month_zero["result"]["spm_units"])
+        )
+        # The schema has an optional list of texts, and no other new key.
+        schema = load_openapi_spec()["components"]["schemas"][
+            "CalculateSuccessResponse"
+        ]
+        assert "warnings" not in schema["required"]
+        assert schema["properties"]["warnings"]["items"] == {"type": "string"}
+        assert type(warnings) is list and type(warnings[0]) is str
+        assert set(without) == set(schema["required"])
+
+    def test__numbers_sent_as_text__count_for_the_pregnancy_warning(
+        self, client
+    ):
+        def warnings(**axes):
+            household = {
+                "people": {
+                    "you": {
+                        "age": {"2026": 28},
+                        "is_pregnant": {"2026": True},
+                    }
+                },
+                "households": {
+                    "household": {
+                        "members": ["you"],
+                        "state_fips": {"2026": "+015"},
+                    }
+                },
+                **axes,
+            }
+            response = client.post(
+                "/us/calculate",
+                json={"household": household},
+                headers=self.auth_headers,
+            )
+            assert response.status_code == 200
+            return json.loads(response.data).get("warnings", [])
+
+        month = {
+            "name": "current_pregnancy_month",
+            "period": "2026-07",
+            "index": " 0 ",
+            "min": 7,
+            "max": 8,
+            "count": 2,
+        }
+
+        [warning] = warnings()
+        assert "In Hawaii, cash aid" in warning
+        assert warnings(axes=[[month]]) == []
 
     def test__unknown_input_variable__returns_400_with_errors(self, client):
         household = {
