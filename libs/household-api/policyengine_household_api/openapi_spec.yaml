@@ -204,7 +204,7 @@ paths:
                   value:
                     status: error
                     code: unsupported_version
-                    message: "No active household API app serves `us` package version `9.9.9`"
+                    message: "No active failover channel serves `us` package version `9.9.9`"
                     requested_version: "9.9.9"
                     country_id: us
                     available_versions:
