@@ -1,3 +1,26 @@
+## [0.35.1] - 2026-12-31
+
+### Changed
+
+- Update PolicyEngine UK to 3.29.3.
+
+
+## [0.35.0] - 2026-12-31
+
+### Added
+
+- Warn when a request has `is_pregnant` without the month of the pregnancy in a US state where cash aid for a pregnancy alone depends on it.
+  Ignore nine variable names that the US model replaced by 2.299.4, with a warning that says what to use instead of an error.
+
+
+## [0.34.12] - 2026-12-29
+
+### Changed
+
+- Update PolicyEngine US to 2.299.4.
+  Update PolicyEngine Core to 3.63.0 as required by US.
+
+
 ## [0.34.11] - 2026-12-23
 
 ### Changed

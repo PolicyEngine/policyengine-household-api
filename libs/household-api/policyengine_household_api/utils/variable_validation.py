@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 from policyengine_household_common.deprecated_inputs import (
-    DEPRECATED_VARIABLES,
+    is_ignored_name,
 )
 from policyengine_household_common.household import VARIABLE_BLACKLIST
 
@@ -91,9 +91,8 @@ def validate_household_variables(
 
 
 def _is_available_variable(variable_name: str, system) -> bool:
-    return (
-        variable_name in system.variables
-        or variable_name in DEPRECATED_VARIABLES
+    return variable_name in system.variables or is_ignored_name(
+        variable_name, system
     )
 
 
