@@ -110,7 +110,7 @@ jobs:
       # How resolve_modal_release_config.py classifies this deploy. Downstream
       # jobs key off these -- notably the gate-production go-live gate below:
       #   deploy_mode `release` -> a version release: the merged PR body carries
-      #     a `modal_release` YAML block (the weekly policyengine-us bot always
+      #     a `modal_release` YAML block (the weekly country package bot always
       #     adds one, and check_modal_release_body.py requires it on any US/UK
       #     package-version bump), OR it is a manual workflow_dispatch. Promotes
       #     frontier/current and retires old apps.
@@ -706,7 +706,7 @@ jobs:
       ]
     # Manual production go-live gate. It pauses ONLY version releases, NOT every
     # deploy. A deploy is a `release` when the merged PR body carries a
-    # `modal_release` block (the weekly policyengine-us update, or any US/UK
+    # `modal_release` block (the weekly country package update, or any US/UK
     # package-version bump) or when it is a manual workflow_dispatch -- see the
     # `deploy_mode` definition on the resolve-modal-release-config job above.
     # Releases route through the protected `production-gate` environment and wait

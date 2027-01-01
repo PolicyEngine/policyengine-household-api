@@ -1,4 +1,4 @@
-name: Weekly US Household API Update
+name: Weekly US and UK Household API Update
 
 on:
   schedule:
@@ -8,8 +8,16 @@ on:
     # evening, and the weekly release then waits at the production-gate
     # approval for a deliberate Wednesday go-live. See issue #1558.
     - cron: "0 22 * * 2"
-  # Allow manual trigger
+  # Allow manual trigger. Choosing one country leaves the other's version as
+  # it is on main, for example when one country's new release fails the PR's
+  # checks. The run replaces the content of the open weekly PR.
   workflow_dispatch:
+    inputs:
+      countries:
+        description: "Countries to update"
+        type: choice
+        options: [both, us, uk]
+        default: both
 
 jobs:
   update-packages:
@@ -48,18 +56,30 @@ jobs:
         run: |
           pip install requests packaging
 
-      - name: Check for updates and generate summary
+      - name: Check for updates and write the change lists
         id: check_updates
+        env:
+          # Scheduled runs have no inputs.
+          COUNTRIES: ${{ inputs.countries || 'both' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python .github/scripts/check_updates.py
+
+      - name: Attach the change lists
+        if: steps.check_updates.outputs.has_updates == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: change-lists
+          path: change-lists/
+          if-no-files-found: error
 
       - name: Refresh lockfile
         if: steps.check_updates.outputs.has_updates == 'true'
-        run: uv lock --upgrade-package policyengine-us
+        run: uv lock
 
       - name: No updates available
         if: steps.check_updates.outputs.has_updates != 'true'
         run: |
-          echo "::notice::No package updates available. policyengine_us is already at the latest version."
+          echo "::notice::No package updates available for the chosen countries."
 
       - name: Commit and push changes
         if: steps.check_updates.outputs.has_updates == 'true'

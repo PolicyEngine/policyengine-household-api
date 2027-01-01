@@ -1,15 +1,26 @@
 """Unit tests for check_updates.py"""
 
+import pytest
+from policyengine_household_common.release_config import (
+    parse_modal_release_config_from_body,
+)
+
 from check_updates import (
+    PR_BODY_LIMIT,
+    build_pr_body,
     find_updates,
-    format_changes,
-    generate_changelog_fragment,
+    generate_changelog_fragments,
     get_changes_between_versions,
     get_current_versions,
     parse_changelog_md,
     parse_version,
+    selected_packages,
     update_pyproject_content,
 )
+
+RUN_URL = "https://github.example/runs/1"
+US_UPDATE = {"policyengine_us": {"old": "1.0.0", "new": "1.5.0"}}
+UK_UPDATE = {"policyengine_uk": {"old": "2.0.0", "new": "3.0.0"}}
 
 
 class TestParseVersion:
@@ -74,6 +85,36 @@ class TestFindUpdates:
         updates = find_updates(current, latest)
         assert updates == {}
 
+    def test_finds_updates_for_both_countries(self):
+        current = {"policyengine_us": "1.9.0", "policyengine_uk": "2.0.0"}
+        latest = {"policyengine_us": "1.10.0", "policyengine_uk": "3.0.0"}
+        assert find_updates(current, latest) == {
+            "policyengine_us": {"old": "1.9.0", "new": "1.10.0"},
+            "policyengine_uk": {"old": "2.0.0", "new": "3.0.0"},
+        }
+
+    def test_never_moves_to_an_older_version(self):
+        current = {"policyengine_us": "1.10.0"}
+        latest = {"policyengine_us": "1.9.0"}
+        assert find_updates(current, latest) == {}
+
+
+class TestSelectedPackages:
+    @pytest.mark.parametrize(
+        ("countries", "packages"),
+        [
+            ("both", ["policyengine_us", "policyengine_uk"]),
+            ("us", ["policyengine_us"]),
+            ("uk", ["policyengine_uk"]),
+        ],
+    )
+    def test_reads_the_choice(self, countries, packages):
+        assert selected_packages(countries) == packages
+
+    def test_rejects_an_unknown_choice(self):
+        with pytest.raises(ValueError, match="ca"):
+            selected_packages("ca")
+
 
 class TestUpdatePyprojectContent:
     def test_updates_version_with_underscore(self):
@@ -100,6 +141,21 @@ dependencies = [
         assert "flask==2.0.0" in result
         assert "policyengine_us==1.5.0" in result
         assert "requests==2.28.0" in result
+
+    def test_keeps_another_package_with_the_same_version(self):
+        content = '"policyengine_uk==1.0.0", "policyengine_us==1.0.0"'
+        assert (
+            update_pyproject_content(content, US_UPDATE)
+            == '"policyengine_uk==1.0.0", "policyengine_us==1.5.0"'
+        )
+
+    @pytest.mark.parametrize(
+        "content",
+        ['"policyengine_us>=1.0.0"', '"policyengine_us==1.0.0"\n' * 2],
+    )
+    def test_fails_unless_one_pin_is_replaced(self, content):
+        with pytest.raises(ValueError, match="policyengine_us"):
+            update_pyproject_content(content, US_UPDATE)
 
 
 class TestGetChangesBetweenVersions:
@@ -134,7 +190,7 @@ class TestParseChangelogMd:
         result = parse_changelog_md(text)
         assert len(result) == 1
         assert result[0]["version"] == "1.0.0"
-        assert result[0]["changes"]["added"] == ["Initial release"]
+        assert result[0]["changes"]["Added"] == ["Initial release"]
 
     def test_multiple_versions(self):
         text = (
@@ -157,10 +213,10 @@ class TestParseChangelogMd:
         result = parse_changelog_md(text)
         assert len(result) == 1
         changes = result[0]["changes"]
-        assert changes["added"] == ["Feature A"]
-        assert changes["fixed"] == ["Bug B"]
-        assert changes["changed"] == ["Update C"]
-        assert changes["removed"] == ["Old thing D"]
+        assert changes["Added"] == ["Feature A"]
+        assert changes["Fixed"] == ["Bug B"]
+        assert changes["Changed"] == ["Update C"]
+        assert changes["Removed"] == ["Old thing D"]
 
     def test_dates_with_timestamps_ignored(self):
         text = "## [2.0.0] - 2024-06-15\n\n### Changed\n\n- Big update\n"
@@ -180,53 +236,85 @@ class TestParseChangelogMd:
         assert parse_changelog_md("") == []
         assert parse_changelog_md(None) == []
 
+    def test_keeps_the_full_heading_and_later_rows_of_an_entry(self):
+        text = (
+            "## [3.0.0] - 2026-12-10\n\n### Breaking changes\n\n"
+            "- First row.\n  Second row.\n\n- Next entry.\n"
+        )
+        result = parse_changelog_md(text)
+        assert result[0]["changes"] == {
+            "Breaking changes": ["First row.\n  Second row.", "Next entry."]
+        }
+        assert result[0]["text"] == text
 
-class TestFormatChanges:
-    def test_formats_all_categories(self):
-        entries = [
-            {
-                "changes": {
-                    "added": ["Feature A"],
-                    "changed": ["Update B"],
-                    "fixed": ["Fix C"],
-                    "removed": ["Remove D"],
+    def test_drops_a_repeated_list_marker(self):
+        # Many policyengine-uk entries start with "- - ".
+        text = "## [3.0.0] - 2026-12-10\n\n### Fixed\n\n- - A fix.\n"
+        result = parse_changelog_md(text)
+        assert result[0]["changes"] == {"Fixed": ["A fix."]}
+
+
+def entries(version, **changes):
+    return [{"version": version, "text": "", "changes": changes}]
+
+
+class TestBuildPrBody:
+    @pytest.mark.parametrize(
+        ("updates", "promotes"),
+        [
+            (US_UPDATE, True),
+            (UK_UPDATE, False),
+            ({**US_UPDATE, **UK_UPDATE}, True),
+        ],
+    )
+    def test_only_a_us_update_moves_frontier_to_current(
+        self, updates, promotes
+    ):
+        changes = {package: [] for package in updates}
+        body = build_pr_body(updates, changes, RUN_URL)
+        config = parse_modal_release_config_from_body(body)
+        assert config.new_app_target == "frontier"
+        assert config.promote_existing_frontier is promotes
+        assert config.cleanup_target == "retired"
+
+    def test_counts_all_changes_and_quotes_only_the_urgent_ones(self):
+        changes = {
+            "policyengine_uk": [
+                {
+                    "version": "3.0.0",
+                    "text": "",
+                    "changes": {
+                        "Breaking changes": ["A new error."],
+                        "Fixed": ["Fix one.", "Fix two."],
+                        "Removed": ["An old variable."],
+                    },
                 }
-            }
-        ]
-        result = format_changes(entries)
-        assert "### Added" in result
-        assert "- Feature A" in result
-        assert "### Changed" in result
-        assert "- Update B" in result
-        assert "### Fixed" in result
-        assert "- Fix C" in result
-        assert "### Removed" in result
-        assert "- Remove D" in result
+            ]
+        }
+        body = build_pr_body(UK_UPDATE, changes, RUN_URL)
+        assert "Breaking changes: 1, Fixed: 2, Removed: 1" in body
+        assert "- A new error." in body
+        assert "- An old variable." in body
+        assert "Fix one." not in body
+        assert f"]({RUN_URL})" in body
 
-    def test_combines_multiple_entries(self):
-        entries = [
-            {"changes": {"added": ["Feature 1"]}},
-            {"changes": {"added": ["Feature 2"]}},
-        ]
-        result = format_changes(entries)
-        assert "- Feature 1" in result
-        assert "- Feature 2" in result
-
-    def test_returns_default_for_empty_entries(self):
-        result = format_changes([])
-        assert result == "No detailed changes available."
-
-    def test_handles_missing_change_categories(self):
-        entries = [{"changes": {"added": ["Only added"]}}]
-        result = format_changes(entries)
-        assert "### Added" in result
-        assert "### Changed" not in result
-        assert "### Fixed" not in result
-        assert "### Removed" not in result
+    def test_leaves_out_quotes_that_would_not_fit(self):
+        changes = {
+            "policyengine_uk": entries("3.0.0", Removed=["x" * PR_BODY_LIMIT])
+        }
+        body = build_pr_body(UK_UPDATE, changes, RUN_URL)
+        assert len(body) < PR_BODY_LIMIT
+        assert "Removed: 1" in body
+        assert parse_modal_release_config_from_body(body)
 
 
-class TestGenerateChangelogFragment:
-    def test_generates_correct_format(self):
-        updates = {"policyengine_us": {"old": "1.0.0", "new": "1.5.0"}}
-        result = generate_changelog_fragment(updates)
-        assert result == "Update PolicyEngine US to 1.5.0.\n"
+class TestGenerateChangelogFragments:
+    def test_writes_one_fragment_for_each_package(self):
+        assert generate_changelog_fragments({**US_UPDATE, **UK_UPDATE}) == {
+            "policyengine-us-1.5.0.changed.md": (
+                "Update PolicyEngine US to 1.5.0.\n"
+            ),
+            "policyengine-uk-3.0.0.changed.md": (
+                "Update PolicyEngine UK to 3.0.0.\n"
+            ),
+        }

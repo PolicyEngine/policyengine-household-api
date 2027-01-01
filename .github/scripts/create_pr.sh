@@ -1,9 +1,8 @@
 #!/bin/bash
 #
-# Create or update a PR for the weekly policyengine-us update.
+# Create or update the PR for the weekly country package update.
 #
-# This script reads pr_summary.md and creates/updates a PR with the
-# formatted body.
+# This script uses pr_body.md, which check_updates.py writes, as the body.
 #
 # Usage: ./create_pr.sh
 #
@@ -12,41 +11,13 @@
 #
 set -e
 
-BRANCH_NAME="bot/weekly-us-update"
-PR_TITLE="Weekly policyengine-us update"
+BRANCH_NAME="bot/weekly-country-update"
+PR_TITLE="Weekly country package update"
 
-# Build PR body with summary
-if [ ! -f "pr_summary.md" ]; then
-    echo "Error: pr_summary.md not found"
+if [ ! -f "pr_body.md" ]; then
+    echo "Error: pr_body.md not found"
     exit 1
 fi
-
-PR_SUMMARY=$(cat pr_summary.md)
-
-PR_BODY=$(cat <<EOF
-## Summary
-
-Automated weekly update of policyengine-us.
-
-Related to #1178
-
-## Modal Version Release
-
-\`\`\`yaml
-modal_release:
-  new_app_target: frontier
-  promote_existing_frontier: true
-  cleanup_target: retired
-\`\`\`
-
-## Version Updates
-
-${PR_SUMMARY}
-
----
-Generated automatically by GitHub Actions
-EOF
-)
 
 # Check if PR already exists
 EXISTING_PR=$(gh pr list --head "$BRANCH_NAME" --json number --jq '.[0].number' 2>/dev/null || echo "")
@@ -54,10 +25,10 @@ EXISTING_PR=$(gh pr list --head "$BRANCH_NAME" --json number --jq '.[0].number' 
 if [ -n "$EXISTING_PR" ]; then
     echo "PR #$EXISTING_PR already exists, updating it"
     # Use REST API instead of gh pr edit to avoid GraphQL read:org scope requirement
-    gh api --method PATCH "/repos/{owner}/{repo}/pulls/$EXISTING_PR" -f body="$PR_BODY"
+    gh api --method PATCH "/repos/{owner}/{repo}/pulls/$EXISTING_PR" -F body=@pr_body.md
 else
     echo "Creating new PR"
     gh pr create \
         --title "$PR_TITLE" \
-        --body "$PR_BODY"
+        --body-file pr_body.md
 fi

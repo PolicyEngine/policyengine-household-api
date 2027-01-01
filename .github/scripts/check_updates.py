@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 """
-Check for PolicyEngine package updates and generate PR summary.
+Prepare the weekly update of the US and UK country packages.
 
-This script checks PyPI for newer versions of PolicyEngine packages,
-updates pyproject.toml if needed, and generates changelog summaries.
+This script checks PyPI for newer versions of the country packages and
+updates their pins, and the policyengine-core pin when the new versions
+need it. It also writes the pull request's text and one list of changes
+for each updated country.
+
+Environment variables:
+    COUNTRIES - `both` (the default), `us` or `uk`
+    RUN_URL - address of the workflow run that holds the change lists
 """
 
 import os
 import re
 import sys
 import tomllib
+from collections import Counter
 from pathlib import Path
 
 import requests
@@ -17,11 +24,53 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
 
-# Packages to track (US only - UK is updated separately)
-PACKAGES = ["policyengine_us"]
+# Packages to track
+PACKAGES = ["policyengine_us", "policyengine_uk"]
 
 # Map package names to GitHub repos
-REPO_MAP = {"policyengine_us": "PolicyEngine/policyengine-us"}
+REPO_MAP = {
+    "policyengine_us": "PolicyEngine/policyengine-us",
+    "policyengine_uk": "PolicyEngine/policyengine-uk",
+}
+
+LABELS = {
+    "policyengine_us": "US",
+    "policyengine_uk": "UK",
+    "policyengine_core": "Core",
+}
+
+PYPROJECT_PATH = Path("libs/household-api/pyproject.toml")
+PR_BODY_PATH = Path("pr_body.md")
+CHANGE_LISTS_DIR = Path("change-lists")
+CHANGELOG_DIR = Path("changelog.d")
+
+DEFAULT_RUN_URL = (
+    "https://github.com/PolicyEngine/policyengine-household-api"
+    "/actions/workflows/weekly-update.yaml"
+)
+
+# Entries under these changelog headings are quoted in the pull request
+QUOTED_HEADINGS = ("Breaking changes", "Removed")
+
+# GitHub refuses a pull request body longer than this
+PR_BODY_LIMIT = 65_536
+
+REQUEST_TIMEOUT_SECONDS = 30
+
+
+def pypi_name(pkg):
+    """Return the name that PyPI shows for a package."""
+    return pkg.replace("_", "-")
+
+
+def selected_packages(countries):
+    """Return the packages to update for `both`, `us` or `uk`."""
+    if countries == "both":
+        return list(PACKAGES)
+    package = f"policyengine_{countries}"
+    if package not in PACKAGES:
+        raise ValueError(f"Unknown choice of countries: {countries}")
+    return [package]
 
 
 def parse_version(version_str):
@@ -47,14 +96,16 @@ def get_current_versions(pyproject_content, packages=PACKAGES):
     return current_versions
 
 
-def get_latest_versions():
-    """Fetch latest versions from PyPI for all tracked packages."""
+def get_latest_versions(packages):
+    """Fetch the latest version of each package from PyPI."""
     latest_versions = {}
-    for pkg in PACKAGES:
-        pypi_name = pkg.replace("_", "-")
-        resp = requests.get(f"https://pypi.org/pypi/{pypi_name}/json")
-        if resp.status_code == 200:
-            latest_versions[pkg] = resp.json()["info"]["version"]
+    for pkg in packages:
+        response = requests.get(
+            f"https://pypi.org/pypi/{pypi_name(pkg)}/json",
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        latest_versions[pkg] = response.json()["info"]["version"]
     return latest_versions
 
 
@@ -63,7 +114,7 @@ def find_updates(current_versions, latest_versions):
     updates = {}
     for pkg in PACKAGES:
         if pkg in current_versions and pkg in latest_versions:
-            if current_versions[pkg] != latest_versions[pkg]:
+            if Version(latest_versions[pkg]) > Version(current_versions[pkg]):
                 updates[pkg] = {
                     "old": current_versions[pkg],
                     "new": latest_versions[pkg],
@@ -71,22 +122,35 @@ def find_updates(current_versions, latest_versions):
     return updates
 
 
-def find_required_core_update(pyproject_content, us_version):
-    """Raise the core pin only when the new US release requires it."""
+def fetch_core_requirements(pkg, version):
+    """Fetch the policyengine-core versions that a release accepts."""
     response = requests.get(
-        f"https://pypi.org/pypi/policyengine-us/{us_version}/json",
-        timeout=30,
+        f"https://pypi.org/pypi/{pypi_name(pkg)}/{version}/json",
+        timeout=REQUEST_TIMEOUT_SECONDS,
     )
     response.raise_for_status()
     requirements = [
         Requirement(value)
         for value in response.json()["info"].get("requires_dist") or []
     ]
-    core_requirements = [
+    return [
         requirement.specifier
         for requirement in requirements
         if canonicalize_name(requirement.name) == "policyengine-core"
         and requirement.marker is None
+    ]
+
+
+def find_required_core_update(pyproject_content, country_versions):
+    """Raise the core pin only when the country versions require it.
+
+    `country_versions` holds the version of every country package after the
+    update, including one that isn't changing, because they share one core.
+    """
+    core_requirements = [
+        specifier
+        for pkg, version in country_versions.items()
+        for specifier in fetch_core_requirements(pkg, version)
     ]
     if not core_requirements:
         return {}
@@ -98,7 +162,8 @@ def find_required_core_update(pyproject_content, us_version):
         return {}
 
     response = requests.get(
-        "https://pypi.org/pypi/policyengine-core/json", timeout=30
+        "https://pypi.org/pypi/policyengine-core/json",
+        timeout=REQUEST_TIMEOUT_SECONDS,
     )
     response.raise_for_status()
     candidates = [
@@ -112,9 +177,14 @@ def find_required_core_update(pyproject_content, us_version):
         and any(not file.get("yanked", False) for file in files)
     ]
     if not candidates:
+        releases = " and ".join(
+            f"{pypi_name(pkg)} {version}"
+            for pkg, version in country_versions.items()
+        )
         raise ValueError(
             f"No stable policyengine-core upgrade from {current_version} "
-            f"satisfies policyengine-us {us_version}"
+            f"satisfies {releases}. Running the update for one country may "
+            "avoid this."
         )
     return {
         "policyengine_core": {
@@ -125,38 +195,44 @@ def find_required_core_update(pyproject_content, us_version):
 
 
 def update_pyproject_content(pyproject_content, updates):
-    """Update pyproject.toml content with new versions."""
+    """Update pyproject.toml content with new versions.
+
+    Raises an error unless each package has exactly one pin to replace.
+    """
     new_content = pyproject_content
     for pkg, versions in updates.items():
         pattern = (
             rf'("{pkg.replace("_", "[-_]")}==)'
             rf'{re.escape(versions["old"])}(")'
         )
-        new_content = re.sub(
+        new_content, replaced = re.subn(
             pattern,
             rf"\g<1>{versions['new']}\g<2>",
             new_content,
         )
+        if replaced != 1:
+            raise ValueError(
+                f"Expected one {pkg}=={versions['old']} pin, found {replaced}"
+            )
     return new_content
 
 
 def fetch_changelog(pkg):
     """Fetch changelog from GitHub for a package."""
-    repo = REPO_MAP.get(pkg)
-    if not repo:
-        return None
-    url = f"https://raw.githubusercontent.com/{repo}/main/CHANGELOG.md"
-    resp = requests.get(url)
-    if resp.status_code == 200:
-        return resp.text
-    return None
+    response = requests.get(
+        f"https://raw.githubusercontent.com/{REPO_MAP[pkg]}/main/CHANGELOG.md",
+        timeout=REQUEST_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return response.text
 
 
 def parse_changelog_md(text):
     """Parse a Keep a Changelog markdown file into structured entries.
 
     Returns a list of dicts like:
-        [{"version": "1.2.3", "changes": {"added": [...], "fixed": [...]}}, ...]
+        [{"version": "1.2.3", "text": "## [1.2.3] - ...",
+          "changes": {"Added": [...], "Fixed": [...]}}, ...]
     """
     if not text:
         return []
@@ -171,6 +247,7 @@ def parse_changelog_md(text):
         if version_match:
             current_entry = {
                 "version": version_match.group(1),
+                "text": f"{line}\n",
                 "changes": {},
             }
             entries.append(current_entry)
@@ -179,20 +256,27 @@ def parse_changelog_md(text):
 
         if current_entry is None:
             continue
+        current_entry["text"] += f"{line}\n"
 
         # Match category heading: ### Added, ### Changed, etc.
-        category_match = re.match(r"^###\s+(\w+)", line)
+        category_match = re.match(r"^###\s+(.+)", line)
         if category_match:
-            current_category = category_match.group(1).lower()
+            current_category = category_match.group(1).strip()
             continue
 
         # Match list item: - Some change description
-        item_match = re.match(r"^-\s+(.+)", line)
+        item_match = re.match(r"^(?:-\s+)+(.+)", line)
         if item_match and current_category:
             current_entry["changes"].setdefault(current_category, [])
             current_entry["changes"][current_category].append(
                 item_match.group(1)
             )
+            continue
+
+        # Match a later row of the same list item, which is indented
+        items = current_entry["changes"].get(current_category)
+        if items and re.match(r"^\s+\S", line):
+            items[-1] += f"\n{line}"
 
     return entries
 
@@ -216,90 +300,105 @@ def get_changes_between_versions(changelog, old_version, new_version):
     return relevant_entries
 
 
-def format_changes(entries):
-    """Format changelog entries as markdown."""
-    added = []
-    changed = []
-    fixed = []
-    removed = []
+def release_block(updates):
+    """Return the Modal release settings for the pull request.
 
-    for entry in entries:
-        changes = entry.get("changes", {})
-        added.extend(changes.get("added", []))
-        changed.extend(changes.get("changed", []))
-        fixed.extend(changes.get("fixed", []))
-        removed.extend(changes.get("removed", []))
-
-    sections = []
-    if added:
-        sections.append(
-            "### Added\n" + "\n".join(f"- {item}" for item in added)
-        )
-    if changed:
-        sections.append(
-            "### Changed\n" + "\n".join(f"- {item}" for item in changed)
-        )
-    if fixed:
-        sections.append(
-            "### Fixed\n" + "\n".join(f"- {item}" for item in fixed)
-        )
-    if removed:
-        sections.append(
-            "### Removed\n" + "\n".join(f"- {item}" for item in removed)
-        )
-
+    A US update moves the version on `frontier` to `current`, as every week.
+    A UK-only update replaces `frontier` alone, so that the US version on
+    `current` doesn't change between the weekly US updates.
+    """
+    promote = "true" if "policyengine_us" in updates else "false"
     return (
-        "\n\n".join(sections) if sections else "No detailed changes available."
+        "```yaml\n"
+        "modal_release:\n"
+        "  new_app_target: frontier\n"
+        f"  promote_existing_frontier: {promote}\n"
+        "  cleanup_target: retired\n"
+        "```"
     )
 
 
-def generate_summary(updates):
-    """Generate PR summary with version table and changelogs."""
-    summary_parts = []
+def describe_changes(pkg, versions, entries, quote=True):
+    """Describe one country's changes for the pull request."""
+    counts = Counter()
+    quoted = {heading: [] for heading in QUOTED_HEADINGS}
+    for entry in entries:
+        for heading, items in entry["changes"].items():
+            counts[heading] += len(items)
+            if heading in quoted:
+                quoted[heading].extend(items)
 
-    # Version table
-    version_table = "| Package | Old Version | New Version |\n|---------|-------------|-------------|\n"
-    for pkg, versions in updates.items():
-        version_table = (
-            version_table
-            + f"| {pkg} | {versions['old']} | {versions['new']} |\n"
-        )
-    summary_parts.append(version_table)
-
-    # Changelog for each package
-    for pkg, versions in updates.items():
-        changelog_text = fetch_changelog(pkg)
-        changelog = (
-            parse_changelog_md(changelog_text) if changelog_text else None
-        )
-        if changelog:
-            entries = get_changes_between_versions(
-                changelog, versions["old"], versions["new"]
+    parts = [f"## {LABELS[pkg]}: {versions['old']} → {versions['new']}"]
+    if counts:
+        parts.append(
+            ", ".join(
+                f"{heading}: {count}"
+                for heading, count in sorted(counts.items())
             )
-            if entries:
-                formatted = format_changes(entries)
-                summary_parts.append(
-                    f"## What Changed ({pkg} {versions['old']} → {versions['new']})\n\n{formatted}"
-                )
-            else:
-                summary_parts.append(
-                    f"## What Changed ({pkg} {versions['old']} → {versions['new']})\n\nNo changelog entries found between these versions."
-                )
-
-    return "\n\n".join(summary_parts)
-
-
-def generate_changelog_fragment(updates):
-    """Generate towncrier changelog fragment content for this repo."""
-    new_version = updates["policyengine_us"]["new"]
-    fragment = f"Update PolicyEngine US to {new_version}.\n"
-    if "policyengine_core" in updates:
-        core_version = updates["policyengine_core"]["new"]
-        fragment = (
-            fragment
-            + f"Update PolicyEngine Core to {core_version} as required by US.\n"
         )
-    return fragment
+    else:
+        parts.append("No changelog entries found between these versions.")
+    if quote:
+        parts.extend(
+            f"### {heading}\n\n" + "\n".join(f"- {item}" for item in items)
+            for heading, items in quoted.items()
+            if items
+        )
+    return "\n\n".join(parts)
+
+
+def build_pr_body(updates, changes, run_url):
+    """Build the pull request body.
+
+    It quotes breaking changes and removals, unless they would make the body
+    too long for GitHub. The change lists hold every entry.
+    """
+    version_table = "| Package | Old version | New version |\n|---|---|---|"
+    for pkg, versions in updates.items():
+        version_table += (
+            f"\n| {pypi_name(pkg)} | {versions['old']} | {versions['new']} |"
+        )
+    introduction = [
+        "Automated weekly update of the country packages.",
+        "Related to #1178",
+        "## Modal Version Release",
+        release_block(updates),
+        "## Version Updates",
+        version_table,
+        "Every change is in the `change-lists` file attached to "
+        f"[the workflow run]({run_url}), with one list for each country.",
+    ]
+    for quote in (True, False):
+        body = "\n\n".join(
+            introduction
+            + [
+                describe_changes(pkg, updates[pkg], entries, quote)
+                for pkg, entries in changes.items()
+            ]
+        )
+        if len(body) < PR_BODY_LIMIT:
+            break
+    return f"{body}\n"
+
+
+def build_change_list(pkg, versions, entries):
+    """Build one country's full list of changes, as its changelog has them."""
+    title = f"# {pypi_name(pkg)} {versions['old']} → {versions['new']}"
+    sections = "".join(entry["text"] for entry in entries)
+    return (
+        f"{title}\n\n"
+        f"{sections or 'No changelog entries found between these versions.'}"
+    )
+
+
+def generate_changelog_fragments(updates):
+    """Return this repo's towncrier fragments, by file name."""
+    return {
+        f"{pypi_name(pkg)}-{versions['new']}.changed.md": (
+            f"Update PolicyEngine {LABELS[pkg]} to {versions['new']}.\n"
+        )
+        for pkg, versions in updates.items()
+    }
 
 
 def write_github_output(key, value):
@@ -312,57 +411,68 @@ def write_github_output(key, value):
 
 def main():
     """Main entry point for the script."""
-    # Read current versions from pyproject.toml
-    with open("libs/household-api/pyproject.toml", "r") as f:
-        pyproject_content = f.read()
+    packages = selected_packages(os.environ.get("COUNTRIES") or "both")
+    pyproject_content = PYPROJECT_PATH.read_text()
 
     current_versions = get_current_versions(pyproject_content)
     print(f"Current versions: {current_versions}")
+    unpinned = [pkg for pkg in PACKAGES if pkg not in current_versions]
+    if unpinned:
+        raise ValueError(f"No exact pin found for {', '.join(unpinned)}")
 
-    # Get latest versions from PyPI
-    latest_versions = get_latest_versions()
+    latest_versions = get_latest_versions(packages)
     print(f"Latest versions: {latest_versions}")
 
-    # Check for updates
     updates = find_updates(current_versions, latest_versions)
-
     if not updates:
         print("No updates available.")
         write_github_output("has_updates", "false")
         return 0
 
+    # Every download comes before the first write, so that a failed one
+    # leaves nothing half updated.
+    changes = {
+        pkg: get_changes_between_versions(
+            parse_changelog_md(fetch_changelog(pkg)),
+            versions["old"],
+            versions["new"],
+        )
+        for pkg, versions in updates.items()
+    }
+    new_versions = {pkg: versions["new"] for pkg, versions in updates.items()}
     updates.update(
         find_required_core_update(
-            pyproject_content, updates["policyengine_us"]["new"]
+            pyproject_content, {**current_versions, **new_versions}
         )
     )
     print(f"Updates available: {updates}")
 
-    # Update pyproject.toml
-    new_pyproject_content = update_pyproject_content(
-        pyproject_content, updates
+    PYPROJECT_PATH.write_text(
+        update_pyproject_content(pyproject_content, updates)
     )
-    with open("libs/household-api/pyproject.toml", "w") as f:
-        f.write(new_pyproject_content)
+    PR_BODY_PATH.write_text(
+        build_pr_body(
+            updates, changes, os.environ.get("RUN_URL") or DEFAULT_RUN_URL
+        )
+    )
+    CHANGE_LISTS_DIR.mkdir(exist_ok=True)
+    for pkg, entries in changes.items():
+        change_list_path = CHANGE_LISTS_DIR / f"{LABELS[pkg].lower()}.md"
+        change_list_path.write_text(
+            build_change_list(pkg, updates[pkg], entries)
+        )
+    CHANGELOG_DIR.mkdir(exist_ok=True)
+    for name, fragment in generate_changelog_fragments(updates).items():
+        (CHANGELOG_DIR / name).write_text(fragment)
 
-    # Generate and save PR summary
-    full_summary = generate_summary(updates)
-    with open("pr_summary.md", "w") as f:
-        f.write(full_summary)
-
-    # Create changelog fragment
-    changelog_dir = Path("changelog.d")
-    changelog_dir.mkdir(exist_ok=True)
-    new_version = updates["policyengine_us"]["new"]
-    fragment_path = changelog_dir / f"policyengine-us-{new_version}.changed.md"
-    fragment_path.write_text(generate_changelog_fragment(updates))
-
-    # Set outputs
     write_github_output("has_updates", "true")
-    updates_str = ", ".join(
-        f"{pkg} to {v['new']}" for pkg, v in updates.items()
+    write_github_output(
+        "updates_summary",
+        ", ".join(
+            f"{pypi_name(pkg)} {versions['new']}"
+            for pkg, versions in updates.items()
+        ),
     )
-    write_github_output("updates_summary", updates_str)
 
     print("Updates prepared successfully!")
     return 0
