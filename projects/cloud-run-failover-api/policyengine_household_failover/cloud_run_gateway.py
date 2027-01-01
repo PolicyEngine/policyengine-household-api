@@ -3,10 +3,12 @@ from __future__ import annotations
 import concurrent.futures
 from contextvars import copy_context
 from dataclasses import dataclass
+from functools import partial
 import http.client
 import json
 import logging
 import os
+import signal
 import threading
 import time
 from typing import Any, Callable
@@ -53,6 +55,7 @@ from policyengine_household_failover.slack_notifications import (
     ALERT_EVENTS as SLACK_ALERT_EVENTS,
 )
 from policyengine_household_failover.slack_notifications import (
+    finish_alerts,
     notify_failover_lifecycle_event,
 )
 from policyengine_household_common.observability.flask import (
@@ -82,6 +85,7 @@ from policyengine_household_common.version_routing import VersionRoutingError
 from policyengine_household_common.worker_dispatch import (
     GATEWAY_RATE_LIMITED_PAYLOAD_KEY,
     call_modal_worker_dispatch,
+    call_with_deadline,
 )
 
 
@@ -118,6 +122,29 @@ CLOUD_RUN_WORKER_TIMEOUT_SECONDS = 180.0
 # out of memory and failing every request in progress on the instance.
 FALLBACK_WORKER_REPLY_LIMIT_BYTES = 64 * 1024 * 1024
 MODAL_EXECUTOR_MAX_WORKERS = 32
+# A quarter of the pool. With fewer stuck calls, enough slots are left.
+MODAL_STUCK_CALL_LIMIT = 8
+# A call counts as stuck when it is still running this long after the gateway
+# gave up on it. Modal lets one call run for 300 seconds ("timeout" in
+# policyengine_household_modal/worker_app.py), counted from when it starts
+# running. The wait for a container comes on top. The gateway's own request
+# timeout (90 seconds by default) leaves room for that wait, but a healthy
+# call that waits longer can still count as stuck until it ends. That is
+# accepted: a higher number would delay recovery in a real outage, and a
+# needless restart lets open requests finish while the other process serves.
+# If both processes restart at once, new requests can wait up to 95 seconds,
+# plus a slow alert and the start of the new process. If Modal's limit is raised above this
+# number, a test in test_worker_app.py fails.
+MODAL_STUCK_SECONDS = 300
+# A channel on its backup holds back a restart while it still gets requests.
+# With none for this long, it is idle and no longer does.
+BACKUP_IDLE_SECONDS = 300
+# The last resort. A restarting process normally ends with Gunicorn's drain,
+# which takes at most ``graceful_timeout`` in gunicorn_config.py.
+RESTART_EXIT_SECONDS = 110
+# How long an ending process waits for its Slack alert, which normally went
+# out during the drain.
+RESTART_ALERT_WAIT_SECONDS = 5
 MODAL_PROBE_EXECUTOR_MAX_WORKERS = 8
 
 # Real user requests to Modal run on this executor. Saturating it is a local
@@ -164,6 +191,7 @@ class ChannelCircuit:
     is_open: bool = False
     opened_at: float = 0.0
     last_probe_at: float = 0.0
+    last_backup_at: float = 0.0
     last_modal_status_check_at: float = 0.0
     recovery_successes: int = 0
 
@@ -203,6 +231,23 @@ class CircuitRegistry:
 
     def is_open(self, channel: str) -> bool:
         return self.state(channel).is_open
+
+    def backup_in_use(self, channel: str) -> bool:
+        """Whether ``channel``, or any channel with recent requests, is on its
+        backup. A probe counts as a request, because an open circuit is
+        probed only when one comes in."""
+        with self._lock:
+            now = self._time()
+            return self._circuits[channel].is_open or any(
+                c.is_open
+                and now - max(c.opened_at, c.last_probe_at, c.last_backup_at)
+                < BACKUP_IDLE_SECONDS
+                for c in self._circuits.values()
+            )
+
+    def record_backup_use(self, channel: str) -> None:
+        with self._lock:
+            self._circuits[channel].last_backup_at = self._time()
 
     def should_probe(self, channel: str) -> bool:
         circuit = self.state(channel)
@@ -382,6 +427,88 @@ class GcsFailoverManifestLoader:
         return json.loads(blob.download_as_text())
 
 
+# Modal calls still running after the gateway gave up on them, with the time
+# it gave up.
+_timed_out: dict[concurrent.futures.Future, float] = {}
+_restart_lock = threading.Lock()
+# True once this process has asked for its own replacement.
+_restarting = False
+
+
+def _forget_call(future: concurrent.futures.Future) -> None:
+    with _restart_lock:
+        _timed_out.pop(future, None)
+
+
+def _restart_process() -> None:
+    # SIGTERM starts Gunicorn's drain. When the drain is over, Gunicorn calls
+    # end_process_if_restarting. The timer is there in case it never does.
+    try:
+        timer = threading.Timer(RESTART_EXIT_SECONDS, os._exit, args=(1,))
+        timer.daemon = True
+        timer.start()
+    except Exception:
+        LOGGER.warning("Failed to start the restart timer", exc_info=True)
+    finally:
+        os.kill(os.getpid(), signal.SIGTERM)
+
+
+def end_process_if_restarting() -> None:
+    """End this process now if it asked for its own replacement.
+
+    A normal exit waits for every thread, and a stuck call's thread never
+    ends. Until the process is gone, Gunicorn doesn't start its replacement.
+    """
+    if _restarting:
+        try:
+            finish_alerts(RESTART_ALERT_WAIT_SECONDS)
+        finally:
+            os._exit(1)
+
+
+def _stuck_calls() -> int:
+    """Count this process's stuck calls. Hold ``_restart_lock``."""
+    cutoff = time.monotonic() - MODAL_STUCK_SECONDS
+    return sum(
+        at < cutoff and future.running() for future, at in _timed_out.items()
+    )
+
+
+def _check_for_restart(
+    circuits: CircuitRegistry, channel: str, restart: Callable[[], None]
+) -> None:
+    """Replace this process if too many of its Modal calls are stuck.
+
+    ``channel`` is the channel of the request that just failed. The restart
+    waits while that channel, or another one that still gets requests, is on
+    its backup: the new process would send those requests to Modal again,
+    and during an outage the restarts would repeat. An idle channel doesn't
+    count. It switches back only when it gets requests, so it could block
+    the restart for days.
+
+    A restart loses what this process holds in memory: an idle channel's
+    switch to its backup, and the rate limit counts.
+    """
+    global _restarting
+    with _restart_lock:
+        if _restarting or circuits.backup_in_use(channel):
+            return
+        if _stuck_calls() < MODAL_STUCK_CALL_LIMIT:
+            return
+        # Calls can end while they are being counted. Every call in this
+        # second count was still running when the first one was over.
+        stuck = _stuck_calls()
+        if stuck < MODAL_STUCK_CALL_LIMIT:
+            return
+        _restarting = True
+    try:
+        _record_failover_event("gateway_process_restarting", stuck_calls=stuck)
+    except Exception:
+        LOGGER.warning("Failed to record the restart", exc_info=True)
+    finally:
+        restart()
+
+
 def create_gateway_app(
     *,
     manifest_loader: Callable[[], dict[str, Any]] | None = None,
@@ -401,6 +528,7 @@ def create_gateway_app(
     modal_canary_timeout_seconds: float | None = None,
     client_id_attributor: Callable[[str | None], str | None] | None = None,
     rate_limit_config: GatewayRateLimitConfig | None = None,
+    restart_process: Callable[[], None] | None = None,
 ) -> Flask:
     app = Flask(__name__)
     init_observability(app, service_role="failover_gateway")
@@ -409,8 +537,6 @@ def create_gateway_app(
     app.config["MAX_CONTENT_LENGTH"] = max_content_length_bytes()
     load_manifest = manifest_loader or GcsFailoverManifestLoader()
     call_modal = modal_request or call_modal_worker
-    probe_modal = modal_health_probe or probe_modal_worker
-    probe_canary = modal_canary_probe or probe_modal_canary
     call_fallback = fallback_request or call_cloud_run_worker
     check_modal_status = modal_status_checker or fetch_modal_status
     warm_fallback = fallback_warmup or warm_cloud_run_worker
@@ -445,6 +571,17 @@ def create_gateway_app(
             MODAL_PROBE_TIMEOUT_SECONDS,
             legacy_timeout_seconds=modal_timeout_seconds,
         )
+    )
+
+    # A probe that hangs would keep its slot in the probe pool. With the pool
+    # full, an open circuit could never close. Requests get no deadline of
+    # their own: a call that ends early hides a dead connection, which stays
+    # in use until _check_for_restart replaces the process.
+    probe_modal = modal_health_probe or partial(
+        probe_modal_worker, timeout_seconds=probe_timeout
+    )
+    probe_canary = modal_canary_probe or partial(
+        probe_modal_canary, timeout_seconds=canary_timeout
     )
 
     @app.before_request
@@ -581,6 +718,7 @@ def create_gateway_app(
                 call_fallback=call_fallback,
                 check_modal_status=check_modal_status,
                 warm_fallback=warm_fallback,
+                restart_process=restart_process or _restart_process,
                 modal_request_timeout_seconds=request_timeout,
                 modal_probe_timeout_seconds=probe_timeout,
                 modal_canary_timeout_seconds=canary_timeout,
@@ -637,7 +775,9 @@ def call_modal_worker(app_name: str, payload: WorkerRequest) -> Response:
     )
 
 
-def probe_modal_worker(app_name: str) -> None:
+def probe_modal_worker(
+    app_name: str, *, timeout_seconds: float | None = None
+) -> None:
     result = _call_modal_worker_dispatch(
         app_name,
         {
@@ -647,12 +787,13 @@ def probe_modal_worker(app_name: str) -> None:
             "headers": {},
             "body": b"",
         },
+        timeout_seconds=timeout_seconds,
     )
     if int(result["status_code"]) != 200:
         raise ModalBackendUnavailable("Modal worker liveness check failed")
 
 
-def probe_modal_canary() -> None:
+def probe_modal_canary(*, timeout_seconds: float | None = None) -> None:
     import modal
 
     app_name = os.getenv(MODAL_CANARY_APP_NAME_ENV, MODAL_CANARY_APP_NAME)
@@ -668,7 +809,13 @@ def probe_modal_canary() -> None:
                 function_name,
             )
         with segment(SegmentName.MODAL_REMOTE_EXECUTION, backend="modal"):
-            result = canary_function.remote()
+            result = (
+                canary_function.remote()
+                if timeout_seconds is None
+                else call_with_deadline(
+                    canary_function, timeout_seconds=timeout_seconds
+                )
+            )
     except Exception as exc:
         raise ModalBackendUnavailable(str(exc)) from exc
     if not isinstance(result, dict) or result.get("ok") is not True:
@@ -678,6 +825,8 @@ def probe_modal_canary() -> None:
 def _call_modal_worker_dispatch(
     app_name: str,
     payload: WorkerRequest,
+    *,
+    timeout_seconds: float | None = None,
 ) -> WorkerResult:
     environment = os.getenv(MODAL_ENVIRONMENT_ENV, "").strip()
     try:
@@ -685,6 +834,7 @@ def _call_modal_worker_dispatch(
             app_name,
             payload,
             environment_name=environment or None,
+            timeout_seconds=timeout_seconds,
         )
     except Exception as exc:
         raise ModalBackendUnavailable(str(exc)) from exc
@@ -793,6 +943,7 @@ def _route_to_backend(
     ],
     check_modal_status: Callable[[], dict[str, Any]],
     warm_fallback: Callable[[ResolvedFailoverChannel], None],
+    restart_process: Callable[[], None],
     modal_request_timeout_seconds: float,
     modal_probe_timeout_seconds: float,
     modal_canary_timeout_seconds: float,
@@ -807,22 +958,25 @@ def _route_to_backend(
         return _route_to_fallback_or_503(
             resolved,
             payload,
+            circuits=circuits,
             call_fallback=call_fallback,
         )
 
     if force_backend != "modal":
-        with segment(SegmentName.CIRCUIT_REFRESH, backend="modal"):
-            _refresh_modal_circuit(
-                resolved,
-                circuits=circuits,
-                policy=policy,
-                probe_modal=probe_modal,
-                probe_canary=probe_canary,
-                check_modal_status=check_modal_status,
-                warm_fallback=warm_fallback,
-                modal_probe_timeout_seconds=modal_probe_timeout_seconds,
-                modal_canary_timeout_seconds=modal_canary_timeout_seconds,
-            )
+        # A restarting process won't call Modal again, so it needs no probe.
+        if not _restarting:
+            with segment(SegmentName.CIRCUIT_REFRESH, backend="modal"):
+                _refresh_modal_circuit(
+                    resolved,
+                    circuits=circuits,
+                    policy=policy,
+                    probe_modal=probe_modal,
+                    probe_canary=probe_canary,
+                    check_modal_status=check_modal_status,
+                    warm_fallback=warm_fallback,
+                    modal_probe_timeout_seconds=modal_probe_timeout_seconds,
+                    modal_canary_timeout_seconds=modal_canary_timeout_seconds,
+                )
         if circuits.is_open(resolved.channel):
             _record_failover_event(
                 "fallback_selected",
@@ -832,8 +986,13 @@ def _route_to_backend(
             return _route_to_fallback_or_503(
                 resolved,
                 payload,
+                circuits=circuits,
                 call_fallback=call_fallback,
             )
+
+    if _restarting:
+        # The drain could cut a new Modal call off before it answers.
+        return _backend_unavailable_response(resolved), "none"
 
     try:
         with segment(SegmentName.MODAL_REQUEST, backend="modal"):
@@ -852,16 +1011,15 @@ def _route_to_backend(
             channel=resolved.channel,
             backend="none",
         )
-        return _backend_unavailable_response(resolved), "none"
     except ModalBackendUnavailable:
         record_event(
             "modal_request_failed",
             channel=resolved.channel,
             backend="modal",
         )
-        if force_backend == "modal":
-            return _backend_unavailable_response(resolved), "none"
-        if circuits.record_failure(resolved.channel, policy):
+        if force_backend != "modal" and circuits.record_failure(
+            resolved.channel, policy
+        ):
             _log_modal_status_after_threshold(
                 resolved.channel,
                 circuits=circuits,
@@ -885,9 +1043,11 @@ def _route_to_backend(
                 return _route_to_fallback_or_503(
                     resolved,
                     payload,
+                    circuits=circuits,
                     call_fallback=call_fallback,
                 )
-        return _backend_unavailable_response(resolved), "none"
+    _check_for_restart(circuits, resolved.channel, restart_process)
+    return _backend_unavailable_response(resolved), "none"
 
 
 def _refresh_modal_circuit(
@@ -992,10 +1152,13 @@ def _route_to_fallback_or_503(
     resolved: ResolvedFailoverChannel,
     payload: WorkerRequest,
     *,
+    circuits: CircuitRegistry,
     call_fallback: Callable[
         [ResolvedFailoverChannel, WorkerRequest], Response
     ],
 ) -> tuple[Response, str]:
+    # Recorded at both ends, because an answer can take minutes.
+    circuits.record_backup_use(resolved.channel)
     try:
         with segment(SegmentName.CLOUD_RUN_REQUEST, backend="cloud_run"):
             return call_fallback(resolved, payload), "cloud_run"
@@ -1006,6 +1169,8 @@ def _route_to_fallback_or_503(
             channel=resolved.channel,
         )
         return _backend_unavailable_response(resolved), "none"
+    finally:
+        circuits.record_backup_use(resolved.channel)
 
 
 def _record_failover_event(event: str, **fields: Any) -> None:
@@ -1159,6 +1324,11 @@ def _run_modal_operation(
         return future.result(timeout=timeout_seconds)
     except concurrent.futures.TimeoutError as exc:
         future.cancel()
+        if executor is _MODAL_EXECUTOR and future.running():
+            with _restart_lock:
+                _timed_out[future] = time.monotonic()
+            # Runs immediately if completion raced with registration.
+            future.add_done_callback(_forget_call)
         raise ModalBackendUnavailable(
             f"Modal operation timed out after {timeout_seconds:g}s"
         ) from exc

@@ -165,6 +165,24 @@ def test_worker_function_options_execution_budget(worker_app):
         assert options["timeout"] == 300
 
 
+def test_gateway_waits_out_worker_timeout_before_calling_it_stuck(
+    worker_app,
+):
+    """The gateway replaces a process when several of its calls to this
+    worker are stuck. A call may run for as long as ``timeout`` allows, so
+    the gateway must wait at least that long before it counts one as stuck.
+    If this fails, raise ``MODAL_STUCK_SECONDS`` too."""
+    from policyengine_household_failover.cloud_run_gateway import (
+        MODAL_STUCK_SECONDS,
+    )
+
+    for environment in ("main", "staging", "testing"):
+        options = worker_app.worker_function_options(
+            modal_environment=environment
+        )
+        assert MODAL_STUCK_SECONDS >= options["timeout"]
+
+
 def test_worker_function_options_do_not_use_deprecated_concurrency_kwarg(
     worker_app,
 ):

@@ -235,3 +235,18 @@ def test_notify_swallows_delivery_failure_without_logging_secret(
     assert submitted is True
     assert "Failed to send Slack failover alert" in caplog.text
     assert webhook_url not in caplog.text
+
+
+def test_notify_reports_a_restart_with_its_stuck_calls(monkeypatch):
+    monkeypatch.setenv(SLACK_WEBHOOK_URL_ENV, WEBHOOK_URL)
+    executor = RecordingExecutor()
+    notifier = SlackFailoverNotifier(executor=executor)
+
+    assert notifier.notify("gateway_process_restarting", stuck_calls=8)
+
+    [(_function, (_url, payload, _timeout))] = executor.calls
+    assert payload["text"] == (
+        "Household API failover: Gateway process restarting"
+    )
+    fields = [field["text"] for field in payload["blocks"][1]["fields"]]
+    assert "*Stuck calls*\n8" in fields

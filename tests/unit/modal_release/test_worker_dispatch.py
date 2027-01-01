@@ -1,5 +1,8 @@
+import time
+
 from flask import Flask, Response, request
 import modal
+import pytest
 
 from policyengine_household_common.worker_dispatch import (
     call_modal_worker_dispatch,
@@ -10,6 +13,7 @@ from policyengine_household_common.routing_metadata import (
     REQUESTED_VERSION_ENVIRON_KEY,
     RESOLVED_CHANNEL_ENVIRON_KEY,
 )
+from tests.fixtures.modal_fakes import FakeWorkerDispatch, install_fake_modal
 
 
 def test_dispatch_to_flask_app_preserves_request_shape():
@@ -230,3 +234,29 @@ def test_call_modal_worker_dispatch_supports_legacy_function(monkeypatch):
         "function_name": "handle_household_request",
         "payload": payload,
     }
+
+
+def test_both_worker_shapes_share_one_deadline(monkeypatch):
+    worker = FakeWorkerDispatch(
+        results=[], missing_class_after=0.6, hang_at="get"
+    )
+    install_fake_modal(monkeypatch, worker)
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        call_modal_worker_dispatch("current-app", {}, timeout_seconds=1)
+
+    # A second full limit would end after 1.6 seconds.
+    assert 0.9 < time.monotonic() - started < 1.5
+
+
+def test_older_worker_shape_gets_the_time_that_is_left(monkeypatch):
+    worker = FakeWorkerDispatch(
+        results=[{"status_code": 200}], missing_class_after=0.1
+    )
+    install_fake_modal(monkeypatch, worker)
+
+    call_modal_worker_dispatch("current-app", {}, timeout_seconds=30)
+
+    [left] = worker.get_timeouts
+    assert 20 < left <= 29.95
