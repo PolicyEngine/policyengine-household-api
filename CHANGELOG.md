@@ -1,3 +1,10 @@
+## [0.35.2] - 2027-01-01
+
+### Changed
+
+- Update PolicyEngine UK together with PolicyEngine US in the weekly update, with a separate list of changes for each country.
+
+
 ## [0.35.1] - 2026-12-31
 
 ### Changed
