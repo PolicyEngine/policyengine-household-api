@@ -157,12 +157,18 @@ paths:
                       data_version: null
                       dataset: null
         "400":
-          description: Invalid request payload, unsupported household variable, or malformed policy period key.
+          description: Invalid request payload, unsupported household variable, malformed policy period key, or conflicting or unknown geography inputs (code geography_conflict).
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ApiErrorResponse"
               examples:
+                geography_conflict:
+                  summary: Conflicting or unknown geography inputs
+                  value:
+                    status: error
+                    code: geography_conflict
+                    message: "Incompatible geographic inputs: state_code='CA', zip_code='10001'."
                 unknown_variable:
                   summary: Variable not available
                   value:
@@ -618,6 +624,11 @@ components:
           type: string
           enum:
             - error
+        code:
+          type: string
+          description: Machine-readable error kind. Only the /calculate 400 for conflicting or unknown geography inputs sets it, to geography_conflict; message then carries the geography resolver's text.
+          enum:
+            - geography_conflict
         message:
           type: string
         errors:
